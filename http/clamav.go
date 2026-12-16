@@ -59,23 +59,6 @@ func (e *clamAVServiceError) Error() string {
 	return "ClamAV scan failed: " + e.Message
 }
 
-func normalizeClamAVServiceMessage(message string) string {
-	message = strings.TrimSpace(message)
-	if message == "" {
-		return message
-	}
-
-	normalized := strings.ToLower(message)
-	if strings.Contains(normalized, "file size limit exceeded") ||
-		strings.Contains(normalized, "max size of uploaded file") ||
-		strings.Contains(normalized, "request entity too large") ||
-		strings.Contains(normalized, "payload too large") {
-		return "The configured ClamAV scanner API rejected the file because its upload/stream size limit was reached. File Browser does not enforce this limit and now streams scans without a fixed client timeout. Increase or remove the size limit on the ClamAV API/reverse proxy/clamd server, then scan again. Scanner response: " + message
-	}
-
-	return message
-}
-
 func clamAVHTTPStatus(err error) int {
 	var threat *clamAVThreatError
 	if errors.As(err, &threat) {
@@ -91,14 +74,18 @@ func clamAVHTTPStatus(err error) int {
 }
 
 func testClamAVConnection(ctx context.Context, cfg settings.ClamAV) error {
-	if strings.TrimSpace(cfg.URL) == "" {
-		return &clamAVServiceError{Message: "no ClamAV URL is configured"}
-	}
+	return probeClamAV(ctx, cfg, nil)
+}
 
-	return scanWithClamAV(ctx, cfg, "filebrowser-clamav-test.txt", strings.NewReader("filebrowser ClamAV connectivity test\n"))
+func probeClamAV(ctx context.Context, cfg settings.ClamAV, diag *integrationDiagnostic) error {
+	return scanWithClamAVReport(ctx, cfg, "filebrowser-clamav-test.txt", strings.NewReader("filebrowser ClamAV connectivity test\n"), diag)
 }
 
 func scanWithClamAV(ctx context.Context, cfg settings.ClamAV, filename string, reader io.Reader) error {
+	return scanWithClamAVReport(ctx, cfg, filename, reader, nil)
+}
+
+func scanWithClamAVReport(ctx context.Context, cfg settings.ClamAV, filename string, reader io.Reader, diag *integrationDiagnostic) error {
 	endpoint := strings.TrimSpace(cfg.URL)
 	if endpoint == "" {
 		return &clamAVServiceError{Message: "no ClamAV URL is configured"}
@@ -107,6 +94,7 @@ func scanWithClamAV(ctx context.Context, cfg settings.ClamAV, filename string, r
 	bodyReader, bodyWriter := io.Pipe()
 	defer bodyReader.Close()
 	multipartWriter := multipart.NewWriter(bodyWriter)
+	sent := make(chan struct{})
 
 	go func() {
 		defer bodyWriter.Close()
@@ -126,11 +114,12 @@ func scanWithClamAV(ctx context.Context, cfg settings.ClamAV, filename string, r
 			_ = bodyWriter.CloseWithError(err)
 			return
 		}
+		close(sent)
 	}()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bodyReader)
 	if err != nil {
-		return &clamAVServiceError{Message: err.Error()}
+		return &clamAVServiceError{Message: "invalid scanner endpoint"}
 	}
 
 	req.Header.Set("Content-Type", multipartWriter.FormDataContentType())
@@ -147,10 +136,14 @@ func scanWithClamAV(ctx context.Context, cfg settings.ClamAV, filename string, r
 	// upload scans can legitimately take longer than a fixed deadline. The
 	// request context still controls cancellation when the caller disconnects
 	// or when a higher-level handler cancels the operation.
-	client := &http.Client{}
+	client := &http.Client{CheckRedirect: integrationRedirect}
 	resp, err := client.Do(req)
 	if err != nil {
-		return &clamAVServiceError{Message: err.Error()}
+		message := "could not contact the scanner or send the complete file"
+		if ctx.Err() != nil {
+			message = ctx.Err().Error()
+		}
+		return &clamAVServiceError{Message: message}
 	}
 	defer resp.Body.Close()
 
@@ -162,21 +155,27 @@ func scanWithClamAV(ctx context.Context, cfg settings.ClamAV, filename string, r
 	if len(body) > 1<<20 {
 		return &clamAVServiceError{Message: "scanner result exceeds limit", Unknown: true}
 	}
-	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		if threat := evaluateClamAVResponse(filename, body); threat != nil {
-			return threat
-		}
-
-		message := strings.TrimSpace(string(body))
-		if message == "" {
-			message = resp.Status
-		} else {
-			message = resp.Status + ": " + message
-		}
-		return &clamAVServiceError{Message: normalizeClamAVServiceMessage(message)}
+	verdict := evaluateClamAVResponse(filename, body)
+	var threat *clamAVThreatError
+	if errors.As(verdict, &threat) {
+		return threat
 	}
-
-	return evaluateClamAVResponse(filename, body)
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
+		message := fmt.Sprintf("scanner did not return a final result (HTTP %d)", resp.StatusCode)
+		if resp.StatusCode == http.StatusRequestEntityTooLarge {
+			message += ". Check scanner and reverse proxy upload limits."
+		}
+		return &clamAVServiceError{Message: message, Unknown: resp.StatusCode < 400}
+	}
+	if verdict == nil {
+		select {
+		case <-sent:
+		default:
+			return &clamAVServiceError{Message: "scanner responded before the complete file was transferred", Unknown: true}
+		}
+	}
+	diag.captureVersion(resp.Header.Get("X-ClamAV-Version"), body)
+	return verdict
 }
 
 func evaluateClamAVResponse(filename string, body []byte) error {
@@ -184,13 +183,16 @@ func evaluateClamAVResponse(filename string, body []byte) error {
 	if len(trimmed) == 0 {
 		return &clamAVServiceError{Message: "scanner returned an empty result", Unknown: true}
 	}
-	var parsed any
-	if json.Unmarshal(trimmed, &parsed) == nil {
+	if json.Valid(trimmed) {
+		parsed, ok := scannerJSONValue(json.NewDecoder(bytes.NewReader(trimmed)), 0)
+		if !ok {
+			return &clamAVServiceError{Message: "scanner returned ambiguous JSON", Unknown: true}
+		}
 		if infected, threat, details := jsonContainsInfection(parsed); infected {
 			return &clamAVThreatError{FileName: filename, Threat: threat, Details: details}
 		}
-		if success, ok := jsonBoolField(parsed, "success"); ok && !success {
-			return &clamAVServiceError{Message: firstJSONString(parsed, "message", "error", "detail")}
+		if obj, ok := parsed.(map[string]any); ok && obj["success"] == false {
+			return &clamAVServiceError{Message: "scanner reported an unsuccessful scan"}
 		}
 		if explicitCleanJSON(parsed) {
 			return nil
@@ -337,27 +339,51 @@ func extractClamAVTextThreat(message string) string {
 	return fields[len(fields)-1]
 }
 
-func jsonBoolField(value any, field string) (bool, bool) {
-	switch v := value.(type) {
-	case map[string]any:
-		for key, raw := range v {
-			if strings.EqualFold(key, field) {
-				b, ok := raw.(bool)
-				return b, ok
-			}
-			if b, ok := jsonBoolField(raw, field); ok {
-				return b, ok
-			}
-		}
-	case []any:
-		for _, item := range v {
-			if b, ok := jsonBoolField(item, field); ok {
-				return b, ok
-			}
-		}
+// A map decoded via json.Unmarshal silently overwrites duplicate fields. A
+// scanner verdict must be unambiguous, including aliases differing by case.
+func scannerJSONValue(dec *json.Decoder, depth int) (any, bool) {
+	if depth > 64 {
+		return nil, false
 	}
-
-	return false, false
+	t, err := dec.Token()
+	if err != nil {
+		return nil, false
+	}
+	switch t {
+	case json.Delim('{'):
+		obj := map[string]any{}
+		for dec.More() {
+			key, err := dec.Token()
+			name, ok := key.(string)
+			if err != nil || !ok {
+				return nil, false
+			}
+			name = normalizeClamAVKey(name)
+			if _, found := obj[name]; found {
+				return nil, false
+			}
+			v, ok := scannerJSONValue(dec, depth+1)
+			if !ok {
+				return nil, false
+			}
+			obj[name] = v
+		}
+		_, err = dec.Token()
+		return obj, err == nil
+	case json.Delim('['):
+		var arr []any
+		for dec.More() {
+			v, ok := scannerJSONValue(dec, depth+1)
+			if !ok {
+				return nil, false
+			}
+			arr = append(arr, v)
+		}
+		_, err = dec.Token()
+		return arr, err == nil
+	default:
+		return t, true
+	}
 }
 
 func firstJSONString(value any, fields ...string) string {

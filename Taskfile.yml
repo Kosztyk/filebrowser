@@ -16,7 +16,7 @@ tasks:
       GIT_COMMIT:
         sh: git log -n 1 --format=%h 2>/dev/null || echo source-archive
       VERSION:
-        sh: cat VERSION
+        sh: cat VERSION.txt
 
   build:
     desc: Build both frontend and backend

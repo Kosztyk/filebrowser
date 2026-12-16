@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"github.com/filebrowser/filebrowser/v2/files"
+	bolt "go.etcd.io/bbolt"
 	"log"
 	"os"
 	"time"
@@ -81,13 +82,22 @@ func (m *UploadManager) process(ctx context.Context, e *uploadEntry, r uploadRec
 	d, err := m.dataFor(r)
 	scan := ScanResult{Status: "error"}
 	if err == nil {
-		duration, parseErr := time.ParseDuration(d.settings.ClamAV.ScanTimeout)
-		if parseErr != nil || duration <= 0 {
-			duration = 30 * time.Minute
+		err = files.CompleteUploadContext(ctx, d.user.Fs, r.Stage, r.Offset)
+	}
+	var scanned files.FileVersion
+	if err == nil {
+		scanned, err = files.Version(files.InternalFs(d.user.Fs), r.Stage)
+		if err == nil && (!scanned.Exists || scanned.Size != r.Length || r.Offset != r.Length) {
+			err = files.ErrWriteConflict
 		}
-		scanCtx, cancel := context.WithTimeout(ctx, duration)
-		scan, err = scanUpload(scanCtx, files.InternalFs(d.user.Fs), r.Stage, d.settings.ClamAV, r.Path)
-		cancel()
+	}
+	if err == nil {
+		scanCfg := d.settings.ClamAV
+		if r.RequireScan {
+			scanCfg.Enabled = true
+			scanCfg.OversizePolicy = "scan"
+		}
+		scan, err = scanUpload(ctx, files.InternalFs(d.user.Fs), r.Stage, scanCfg, r.Path)
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -104,15 +114,32 @@ func (m *UploadManager) process(ctx context.Context, e *uploadEntry, r uploadRec
 	}
 	if err != nil {
 		r.Status = "failed"
-		r.CanRetry = scan.Status != "infected"
+		r.CanRetry = scan.Status != "infected" && err != files.ErrWriteConflict
 		if scan.Status == "infected" {
 			r.Status = "infected"
 		}
 		r.Scan = scan
 		r.Message = err.Error()
 		r.UpdatedAt = time.Now()
+		if r.Status == "infected" && m.product != nil && d != nil {
+			r.ExpiresAt = r.UpdatedAt.Add(time.Duration(policyConfig(d).QuarantineDays) * 24 * time.Hour)
+		}
 		if err = m.save(e, r); err != nil {
 			log.Printf("upload result checkpoint: %v", err)
+		}
+		if m.product != nil && d != nil {
+			if scanErr := m.product.recordUploadScan(d, r); scanErr != nil && r.Status == "infected" {
+				r.Status = "rejected"
+				r.ExpiresAt = r.UpdatedAt.Add(time.Duration(d.settings.Tus.RetentionHours) * time.Hour)
+				r.CanRetry = false
+				r.Message = "Infected upload rejected because quarantine could not retain it"
+				_ = m.save(e, r)
+				fs := m.recordFs(r)
+				if removeErr := fs.Remove(r.Stage); removeErr != nil && !os.IsNotExist(removeErr) {
+					log.Printf("rejected upload cleanup: %v", removeErr)
+				}
+				files.ReleaseWrite(fs, r.Path, r.Token)
+			}
 		}
 		return
 	}
@@ -134,6 +161,19 @@ func (m *UploadManager) process(ctx context.Context, e *uploadEntry, r uploadRec
 		m.notify()
 		return
 	}
+	if m.product != nil {
+		if err = m.product.cacheStageScan(latest, r.Stage, scan, scanned); err != nil {
+			r.Status = "failed"
+			r.CanRetry = true
+			r.Message = "Could not persist scan status"
+			if err == files.ErrWriteConflict {
+				r.CanRetry = false
+				r.Message = "Staged file changed while scanning. Start a new upload."
+			}
+			_ = m.save(e, r)
+			return
+		}
+	}
 	r.Scan = scan
 	r.Status = "committing"
 	r.UpdatedAt = time.Now()
@@ -141,7 +181,32 @@ func (m *UploadManager) process(ctx context.Context, e *uploadEntry, r uploadRec
 		log.Printf("upload commit checkpoint: %v", err)
 		return
 	}
-	err = runPublicationHook(latest, "upload", r.Path, func() error { _, err := m.staged(r, latest.user.Fs).Commit(); return err })
+	err = runPublicationHook(latest, "upload", r.Path, func() error {
+		if r.RequestID != "" {
+			m.requestGate.RLock()
+			defer m.requestGate.RUnlock()
+		}
+		// A command hook may have run after the previous permission check.
+		current, err := m.dataFor(r)
+		if err != nil {
+			return err
+		}
+		if err = m.access(e, current, true); err != nil {
+			return err
+		}
+		if current.settings.ClamAV != latest.settings.ClamAV {
+			return fmt.Errorf("scan policy changed before publication")
+		}
+		version, err := files.Version(files.InternalFs(current.user.Fs), r.Stage)
+		if err != nil {
+			return err
+		}
+		if version != scanned {
+			return files.ErrWriteConflict
+		}
+		_, err = m.staged(r, current.user.Fs).Commit()
+		return err
+	})
 	if err != nil {
 		if ok, recoveryErr := m.recoverCommit(e, files.InternalFs(latest.user.Fs)); ok {
 			return
@@ -162,26 +227,45 @@ func (m *UploadManager) process(ctx context.Context, e *uploadEntry, r uploadRec
 	if err = m.save(e, r); err != nil {
 		log.Printf("upload published; final checkpoint will be reconciled: %v", err)
 	}
+	if m.product != nil {
+		m.product.recordUploadScan(latest, r)
+	}
 }
-func (m *UploadManager) expire() {
+func (m *UploadManager) expire() { m.expireUploads("") }
+
+// Release reservations and private stages of revoked or rotated links. Active
+// writers are rechecked on the next pass. Quarantine has its own retention.
+func (m *UploadManager) expireUploads(requestID string) {
 	for _, e := range m.snapshot() {
 		if !e.mu.TryLock() {
 			continue
 		}
 		r := e.record
-		if time.Now().Before(r.ExpiresAt) || e.cancel != nil {
+		if (requestID != "" && r.RequestID != requestID) || e.cancel != nil {
+			e.mu.Unlock()
+			continue
+		}
+		stale := false
+		if r.RequestID != "" && (r.Status == "uploading" || r.Status == "paused" || r.Status == "received" || (r.Status == "failed" && !r.RequireScan)) {
+			err := m.journal.View(func(tx *bolt.Tx) error {
+				_, err := validRequestSession(tx, r)
+				return err
+			})
+			stale = os.IsPermission(err)
+		}
+		if !stale && (requestID != "" || time.Now().Before(r.ExpiresAt)) {
 			e.mu.Unlock()
 			continue
 		}
 		if r.Status == "committing" {
-			if _, err := m.recoverCommit(e, recoveryFs(r)); err != nil && !os.IsNotExist(err) {
+			if _, err := m.recoverCommit(e, m.recordFs(r)); err != nil && !os.IsNotExist(err) {
 				e.mu.Unlock()
 				continue
 			}
 			r = e.record
 		}
-		if (sessionHasStaging(r.Status) || r.Status == "cancelled") && safeStagingRecord(r) {
-			fs := recoveryFs(r)
+		if (sessionHasStaging(r.Status) || r.Status == "cancelled" || r.Status == "rejected") && safeStagingRecord(r) {
+			fs := m.recordFs(r)
 			if err := fs.Remove(r.Stage); err != nil && !os.IsNotExist(err) {
 				e.mu.Unlock()
 				continue

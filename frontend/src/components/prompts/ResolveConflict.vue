@@ -11,8 +11,71 @@
     </div>
 
     <div class="card-content">
-      <template v-if="personalized">
-        <p v-if="isUploadAction != true">
+      <template v-if="isUploadAction">
+        <p>
+          Choose what happens to each existing file. Replaced contents are saved
+          in version history. A changed destination stops the upload so you can
+          compare it again.
+        </p>
+        <div class="upload-conflicts">
+          <article v-for="item in conflict" :key="item.index">
+            <h3>{{ item.name }}</h3>
+            <div class="comparison">
+              <div>
+                <strong>Selected file</strong>
+                <p>
+                  {{ humanSize(item.origin.size) }} ·
+                  {{ humanTime(item.origin.lastModified) }}
+                </p>
+              </div>
+              <div>
+                <strong>Current file</strong>
+                <p>
+                  {{ humanSize(item.dest.size) }} ·
+                  {{ humanTime(item.dest.lastModified) }}
+                </p>
+                <small>{{ item.historyCount || 0 }} previous versions</small>
+              </div>
+            </div>
+            <label
+              >Action<select
+                :value="choice(item)"
+                @change="
+                  choose(item, ($event.target as HTMLSelectElement).value)
+                "
+              >
+                <option value="replace">
+                  Replace and save previous contents
+                </option>
+                <option value="keep-both">Keep both with a new name</option>
+                <option value="skip">Skip this upload</option>
+              </select></label
+            ><button class="button button--flat" @click="compare(item)">
+              Compare text (up to 256 KiB)
+            </button>
+            <p v-if="compareErrors[item.index]" role="alert">
+              {{ compareErrors[item.index] }}
+            </p>
+            <div class="comparison" v-if="comparisons[item.index]">
+              <div>
+                <strong>Selected file</strong>
+                <pre>{{ comparisons[item.index].incoming }}</pre>
+              </div>
+              <div>
+                <strong>Current file</strong>
+                <pre>{{ comparisons[item.index].current }}</pre>
+              </div>
+            </div>
+          </article>
+        </div>
+        <div class="result-buttons">
+          <button @click="chooseAll('replace')">Replace all</button
+          ><button @click="chooseAll('keep-both')">Keep both for all</button
+          ><button @click="chooseAll('skip')">Skip all</button>
+        </div>
+      </template>
+      <template v-else-if="personalized">
+        <p v-if="!isUploadAction">
           {{ $t("prompts.singleConflictResolve") }}
         </p>
         <div class="conflict-list-container">
@@ -25,7 +88,7 @@
                 value="origin"
               />
               {{
-                isUploadAction != true
+                !isUploadAction
                   ? $t("prompts.filesInOrigin")
                   : $t("prompts.uploadingFiles")
               }}
@@ -46,7 +109,7 @@
                 <span>{{ item.name }}</span>
 
                 <template v-if="item.checked.length == 2">
-                  <span v-if="isUploadAction != true" class="result-rename">
+                  <span v-if="!isUploadAction" class="result-rename">
                     {{ $t("prompts.rename") }}
                   </span>
                   <span v-else class="result-error">
@@ -102,7 +165,7 @@
             {{ $t("buttons.overrideAll") }}
           </button>
           <button
-            v-if="isUploadAction != true"
+            v-if="!isUploadAction"
             @click="(e) => resolve(e, ['origin', 'dest'])"
           >
             <i class="material-icons">folder_copy</i>
@@ -142,10 +205,10 @@
           {{ $t("buttons.cancel") }}
         </button>
         <button
-          v-if="personalized"
+          v-if="personalized || isUploadAction"
           id="focus-prompt"
           class="button button--flat"
-          @click="(event) => currentPrompt?.confirm(event, conflict)"
+          @click="confirm"
           :aria-label="$t('buttons.ok')"
           :title="$t('buttons.ok')"
           tabindex="1"
@@ -162,6 +225,8 @@ import { computed, ref } from "vue";
 import { useLayoutStore } from "@/stores/layout";
 import { filesize } from "@/utils";
 import dayjs from "dayjs";
+import { productGet } from "@/api/product";
+import { encodePath } from "@/utils/url";
 
 const layoutStore = useLayoutStore();
 const { currentPrompt } = layoutStore;
@@ -173,6 +238,53 @@ const isUploadAction = ref<boolean | undefined>(
 );
 
 const personalized = ref(false);
+const comparisons = ref<Record<number, { incoming: string; current: string }>>(
+    {}
+  ),
+  compareErrors = ref<Record<number, string>>({});
+const choice = (item: ConflictingResource) =>
+  item.checked.length === 2
+    ? "keep-both"
+    : item.checked.includes("origin")
+      ? "replace"
+      : "skip";
+function choose(item: ConflictingResource, choice: string) {
+  item.checked =
+    choice === "keep-both"
+      ? ["origin", "dest"]
+      : choice === "replace"
+        ? ["origin"]
+        : ["dest"];
+}
+function chooseAll(value: string) {
+  for (const item of conflict.value) choose(item, value);
+}
+function confirm(event: Event) {
+  currentPrompt?.confirm(event, conflict.value);
+}
+async function compare(item: ConflictingResource) {
+  try {
+    if (!item.entry?.file || item.entry.file.size > 256 * 1024)
+      throw new Error("Text comparison is limited to 256 KiB per file");
+    const context = await productGet(
+      "conflicts" + encodePath(item.name) + "?text=true"
+    );
+    if (context.text === undefined)
+      throw new Error(
+        context.comparison || "This file is not available as text"
+      );
+    const incoming = await item.entry.file.text();
+    if (incoming.includes("\0"))
+      throw new Error("Binary content cannot be compared as text");
+    comparisons.value[item.index] = { incoming, current: context.text };
+    item.version = context.version;
+    item.entry.expectedVersion = context.version;
+    item.dest = { size: context.size, lastModified: context.modified };
+    compareErrors.value[item.index] = "";
+  } catch (e) {
+    compareErrors.value[item.index] = String(e);
+  }
+}
 
 const originAllChecked = computed(() => {
   for (const item of conflict.value) {
@@ -245,6 +357,43 @@ const toogleCheckAll = (e: Event) => {
 };
 </script>
 <style scoped>
+.upload-conflicts {
+  max-height: 60vh;
+  overflow: auto;
+}
+.upload-conflicts article {
+  padding: 1em 0;
+  border-bottom: 1px solid var(--divider);
+}
+.upload-conflicts h3 {
+  overflow-wrap: anywhere;
+}
+.upload-conflicts select {
+  padding: 0.5em;
+  background: var(--surfacePrimary);
+  color: var(--textSecondary);
+  border: 1px solid var(--borderPrimary);
+  margin: 0.5em;
+}
+.comparison {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 1em;
+}
+.comparison pre {
+  max-height: 15em;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  background: var(--surfaceSecondary);
+  padding: 0.7em;
+}
+@media (max-width: 650px) {
+  .comparison {
+    grid-template-columns: 1fr;
+  }
+}
+
 .conflict-list-container {
   max-height: 300px;
   overflow: auto;

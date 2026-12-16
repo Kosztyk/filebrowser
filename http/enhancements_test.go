@@ -457,7 +457,7 @@ func TestExtractionRestartSkipsVerifiedEntries(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	if e = writeExtracted(withJobProgress(context.Background(), f, j.ID), d, "/out/one.txt", strings.NewReader("first")); e != nil {
+	if e = writeExtractedVersion(withJobProgress(context.Background(), f, j.ID), d, "/out/one.txt", strings.NewReader("first"), files.FileVersion{}); e != nil {
 		t.Fatal(e)
 	}
 	_ = f.change(j.ID, func(j *Job) error { j.State = "running"; return nil })

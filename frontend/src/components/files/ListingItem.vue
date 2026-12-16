@@ -54,7 +54,7 @@ import { enableThumbs } from "@/utils/constants";
 import { filesize } from "@/utils";
 import dayjs from "dayjs";
 import { files as api } from "@/api";
-import * as upload from "@/utils/upload";
+import { runFileAction, selectedItems } from "@/utils/fileActions";
 import { computed, inject, ref } from "vue";
 import { useRouter } from "vue-router";
 
@@ -171,68 +171,24 @@ const drop = async (event: Event) => {
 
   if (fileStore.selectedCount === 0) return;
 
-  const items: any[] = [];
-
-  for (const i of fileStore.selected) {
-    if (fileStore.req) {
-      items.push({
-        from: fileStore.req?.items[i].url,
-        to: props.url + encodeURIComponent(fileStore.req?.items[i].name),
-        name: fileStore.req?.items[i].name,
-        size: fileStore.req?.items[i].size,
-        isDir: fileStore.req?.items[i].isDir,
-        modified: fileStore.req?.items[i].modified,
-        overwrite: false,
-        rename: false,
-      });
-    }
-  }
-
-  const path = props.url;
-
-  const action = (overwrite?: boolean, rename?: boolean) => {
-    const action =
-      (event as KeyboardEvent).ctrlKey || (event as KeyboardEvent).metaKey
-        ? api.copy
-        : api.move;
-    action(items, overwrite, rename)
-      .then(() => {
-        fileStore.reload = true;
-      })
-      .catch($showError);
-  };
-
-  const conflict = await upload.checkConflict(items, path, true);
-
-  if (conflict.length > 0) {
-    layoutStore.showHover({
-      prompt: "resolve-conflict",
-      props: {
-        conflict: conflict,
-      },
-      confirm: (event: Event, result: Array<ConflictingResource>) => {
-        event.preventDefault();
-        layoutStore.closeHovers();
-        for (let i = result.length - 1; i >= 0; i--) {
-          const item = result[i];
-          if (item.checked.length == 2) {
-            items[item.index].rename = true;
-          } else if (item.checked.length == 1 && item.checked[0] == "origin") {
-            items[item.index].overwrite = true;
-          } else {
-            items.splice(item.index, 1);
-          }
-        }
-        if (items.length > 0) {
-          action();
-        }
-      },
-    });
-
-    return;
-  }
-
-  action(false, false);
+  if (!fileStore.req) return;
+  const items = selectedItems(
+    fileStore.req.items,
+    fileStore.selected,
+    props.url
+  );
+  const copy = (event as DragEvent).ctrlKey || (event as DragEvent).metaKey;
+  await runFileAction(
+    copy ? "copy" : "move",
+    items,
+    props.url,
+    layoutStore,
+    async (selected) => {
+      await (copy ? api.copy : api.move)(selected);
+      fileStore.reload = true;
+    },
+    $showError
+  );
 };
 
 const itemClick = (event: Event | KeyboardEvent) => {

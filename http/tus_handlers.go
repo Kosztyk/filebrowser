@@ -2,7 +2,6 @@ package fbhttp
 
 import (
 	"encoding/base64"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"github.com/filebrowser/filebrowser/v2/files"
@@ -25,6 +24,15 @@ func drainRequestBody(r *http.Request) {
 func tusHeaders(w http.ResponseWriter) {
 	w.Header().Set("Tus-Resumable", "1.0.0")
 	w.Header().Set("Cache-Control", "no-store")
+}
+func beginTus(w http.ResponseWriter, r *http.Request) bool {
+	tusHeaders(w)
+	// Older native clients omitted this optional compatibility header.
+	if versions := r.Header.Values("Tus-Resumable"); len(versions) > 1 || (len(versions) == 1 && versions[0] != "1.0.0") {
+		w.Header().Set("Tus-Version", "1.0.0")
+		return false
+	}
+	return true
 }
 func uploadInfoHeaders(w http.ResponseWriter, i UploadInfo) {
 	tusHeaders(w)
@@ -50,7 +58,12 @@ func uploadErrorState(err error) string {
 	return "error"
 }
 func uploadStatus(err error) int {
+	var tooLarge *http.MaxBytesError
 	switch {
+	case errors.As(err, &tooLarge):
+		return http.StatusRequestEntityTooLarge
+	case errors.Is(err, ErrUploadBusy):
+		return http.StatusTooManyRequests
 	case err == nil:
 		return 200
 	case errors.Is(err, ErrUploadExpired):
@@ -69,6 +82,9 @@ func uploadID(r *http.Request) string { return strings.Split(strings.Trim(r.URL.
 func uploadMetadata(r *http.Request) (map[string]string, error) {
 	out := map[string]string{}
 	raw := r.Header.Get("Upload-Metadata")
+	if len(r.Header.Values("Upload-Metadata")) > 1 {
+		return nil, fmt.Errorf("duplicate Upload-Metadata")
+	}
 	if len(raw) > 8192 {
 		return nil, fmt.Errorf("upload metadata is too large")
 	}
@@ -97,32 +113,22 @@ func uploadMetadata(r *http.Request) (map[string]string, error) {
 }
 func tusPostHandler(m *UploadManager) handleFunc {
 	return withUser(func(w http.ResponseWriter, r *http.Request, d *data) (int, error) {
-		tusHeaders(w)
-		if version := r.Header.Get("Tus-Resumable"); version != "" && version != "1.0.0" {
-			w.Header().Set("Tus-Version", "1.0.0")
-			return 412, fmt.Errorf("unsupported tus version")
+		if !beginTus(w, r) {
+			return http.StatusPreconditionFailed, nil
 		}
 		length, e := getUploadLength(r)
-		if e != nil || length < 0 {
+		if e != nil {
 			return 400, fmt.Errorf("invalid Upload-Length")
 		}
 		meta, e := uploadMetadata(r)
 		if e != nil {
 			return 400, e
 		}
-		if value := meta["sha256"]; value != "" {
-			b, err := hex.DecodeString(value)
-			if err != nil || len(b) != 32 {
-				return 400, fmt.Errorf("invalid expected SHA-256")
-			}
+		expected, e := expectedVersion(r)
+		if e != nil {
+			return http.StatusBadRequest, e
 		}
-		if !d.user.Perm.Create || !d.Check(r.URL.Path) {
-			return 403, nil
-		}
-		if _, e = files.Version(d.user.Fs, r.URL.Path); e != nil {
-			return uploadStatus(e), e
-		}
-		i, e := m.Create(d, r.URL.Path, length, r.URL.Query().Get("override") == "true", meta["modified"], meta["sha256"])
+		i, e := m.Create(d, r.URL.Path, length, r.URL.Query().Get("override") == "true", meta["modified"], meta["sha256"], UploadOptions{ExpectedVersion: expected, KeepBoth: r.URL.Query().Get("conflict") == "keep-both"})
 		if e != nil {
 			return uploadStatus(e), e
 		}
@@ -137,7 +143,9 @@ func tusPostHandler(m *UploadManager) handleFunc {
 }
 func tusHeadHandler(m *UploadManager) handleFunc {
 	return withUser(func(w http.ResponseWriter, r *http.Request, d *data) (int, error) {
-		tusHeaders(w)
+		if !beginTus(w, r) {
+			return http.StatusPreconditionFailed, nil
+		}
 		i, e := m.Info(uploadID(r), d)
 		if e != nil {
 			return uploadStatus(e), e
@@ -151,19 +159,24 @@ func tusHeadHandler(m *UploadManager) handleFunc {
 }
 func tusPatchHandler(m *UploadManager) handleFunc {
 	return withUser(func(w http.ResponseWriter, r *http.Request, d *data) (int, error) {
-		tusHeaders(w)
+		if !beginTus(w, r) {
+			return http.StatusPreconditionFailed, nil
+		}
 		if r.Header.Get("Content-Type") != "application/offset+octet-stream" {
 			drainRequestBody(r)
 			return 415, nil
 		}
 		offset, e := getUploadOffset(r)
-		if e != nil || offset < 0 {
+		if e != nil {
 			drainRequestBody(r)
 			return 400, fmt.Errorf("invalid Upload-Offset")
 		}
 		i, e := m.Patch(uploadID(r), d, offset, r.Body, r.ContentLength)
 		uploadInfoHeaders(w, i)
 		if e != nil {
+			if errors.Is(e, ErrUploadBusy) {
+				w.Header().Set("Retry-After", "1")
+			}
 			drainRequestBody(r)
 			return uploadStatus(e), e
 		}
@@ -172,7 +185,9 @@ func tusPatchHandler(m *UploadManager) handleFunc {
 }
 func tusDeleteHandler(m *UploadManager) handleFunc {
 	return withUser(func(w http.ResponseWriter, r *http.Request, d *data) (int, error) {
-		tusHeaders(w)
+		if !beginTus(w, r) {
+			return http.StatusPreconditionFailed, nil
+		}
 		var e error
 		if r.URL.Query().Get("dismiss") == "true" {
 			e = m.Dismiss(uploadID(r), d)
@@ -218,6 +233,7 @@ func uploadListHandler(m *UploadManager) handleFunc {
 }
 func uploadControlHandler(m *UploadManager, action string) handleFunc {
 	return withUser(func(w http.ResponseWriter, r *http.Request, d *data) (int, error) {
+		w.Header().Set("Cache-Control", "no-store")
 		var i UploadInfo
 		var e error
 		if action == "retry" {
@@ -232,9 +248,20 @@ func uploadControlHandler(m *UploadManager, action string) handleFunc {
 	})
 }
 
+func uploadNumber(r *http.Request, header string) (int64, error) {
+	values := r.Header.Values(header)
+	if len(values) != 1 {
+		return 0, os.ErrInvalid
+	}
+	n, err := strconv.ParseUint(values[0], 10, 63)
+	if err != nil {
+		return 0, os.ErrInvalid
+	}
+	return int64(n), nil
+}
 func getUploadLength(r *http.Request) (int64, error) {
-	return strconv.ParseInt(r.Header.Get("Upload-Length"), 10, 64)
+	return uploadNumber(r, "Upload-Length")
 }
 func getUploadOffset(r *http.Request) (int64, error) {
-	return strconv.ParseInt(r.Header.Get("Upload-Offset"), 10, 64)
+	return uploadNumber(r, "Upload-Offset")
 }

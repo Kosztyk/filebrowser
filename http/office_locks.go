@@ -84,6 +84,15 @@ func (f *featureRuntime) restoreOfficeLocks() error {
 	return nil
 }
 
+// Serialize locks and writes on the same document without blocking every
+// other editor during a long office save or antivirus check.
+func (f *featureRuntime) lockOfficePath(d *data, path string) func() {
+	h := sha256.Sum256([]byte(afero.FullBaseFsPath(files.BasePath(d.user.Fs), path)))
+	lock := &f.office[int(h[0])%len(f.office)]
+	lock.Lock()
+	return lock.Unlock
+}
+
 func officeKey(d *data, path string) string {
 	return credentialHash(afero.FullBaseFsPath(files.BasePath(d.user.Fs), path))
 }
@@ -108,9 +117,8 @@ func (f *featureRuntime) persistOfficeLock(d *data, path string, l files.Lease) 
 	return e
 }
 func (f *featureRuntime) officeLock(w http.ResponseWriter, r *http.Request, d *data, c *wopiFileContext) (int, error) {
-	f.office.Lock()
-	defer f.office.Unlock()
 	path := c.Claims.Path
+	defer f.lockOfficePath(d, path)()
 	old, locked := files.GetLease(d.user.Fs, path)
 	requested := r.Header.Get("X-WOPI-Lock")
 	action := strings.ToUpper(r.Header.Get("X-WOPI-Override"))
@@ -161,12 +169,9 @@ func (f *featureRuntime) officeLock(w http.ResponseWriter, r *http.Request, d *d
 	}
 	return 0, nil
 }
-func (f *featureRuntime) saveOffice(r *http.Request, d *data, path string) error {
+func (f *featureRuntime) saveOffice(r *http.Request, d *data, claims wopiTokenClaims) error {
+	path := claims.Path
 	lease, locked := files.GetLease(d.user.Fs, path)
-	if !locked {
-		_, e := writeFile(d.user.Fs, path, contextReader{r.Context(), r.Body}, d.settings.FileMode, d.settings.DirMode)
-		return e
-	}
 	token := "office-" + officeKey(d, path)[:32]
 	if e := files.InternalFs(d.user.Fs).Remove(filesStagePath(path, token)); e != nil && !os.IsNotExist(e) {
 		return e
@@ -176,7 +181,7 @@ func (f *featureRuntime) saveOffice(r *http.Request, d *data, path string) error
 		return e
 	}
 	defer func() { _ = out.Close(); _ = stage.Abort() }()
-	if stage.Before != lease.Before {
+	if (locked && stage.Before != lease.Before) || (!locked && (!stage.Before.Exists || stage.Before.Size != 0)) {
 		return files.ErrWriteConflict
 	}
 	h := sha256.New()
@@ -192,9 +197,28 @@ func (f *featureRuntime) saveOffice(r *http.Request, d *data, path string) error
 	if e = r.Context().Err(); e != nil {
 		return e
 	}
-	u, e := d.store.Users.Get(d.server.Root, d.server.FollowExternalSymlinks, d.user.ID)
-	if e != nil || !u.Perm.Modify || afero.FullBaseFsPath(files.BasePath(u.Fs), "/") != afero.FullBaseFsPath(files.BasePath(d.user.Fs), "/") {
+	if e = f.checkPublication(d, stage.Fs, stage.Path, path, stage.Before, r.Context()); e != nil {
+		return e
+	}
+	fresh := *d
+	fresh.user, e = d.store.Users.Get(d.server.Root, d.server.FollowExternalSymlinks, d.user.ID)
+	if e != nil || !fresh.user.Perm.Download || !fresh.user.Perm.Modify || !sameScope(&fresh, scopeOf(d)) {
 		return os.ErrPermission
+	}
+	fresh.settings, e = d.store.Settings.Get()
+	if e != nil || !fresh.Check(path) || scanPolicy(&fresh) != scanPolicy(d) {
+		return os.ErrPermission
+	}
+	if claims.Account != "" && (!fresh.collaboraConfig().Enabled || !wopiSessionActive(&fresh, claims) ||
+		claims.ExpiresAt == nil || !time.Now().Before(claims.ExpiresAt.Time)) {
+		return os.ErrPermission
+	}
+	if !locked {
+		_, e = stage.Commit()
+		return e
+	}
+	if !time.Now().Before(lease.Expires) {
+		return files.ErrWriteConflict
 	}
 	intent := &publicationIntent{Path: path, Stage: stage.Path, Digest: hex.EncodeToString(h.Sum(nil)), Before: stage.Before}
 	e = f.m.journal.Update(func(tx *bolt.Tx) error {

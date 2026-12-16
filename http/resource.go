@@ -2,11 +2,10 @@ package fbhttp
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
-	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -23,7 +22,9 @@ import (
 )
 
 var resourceGetHandler = withUser(func(w http.ResponseWriter, r *http.Request, d *data) (int, error) {
-	if d.features != nil && r.URL.Query().Get("paged") == "true" {
+	q := r.URL.Query()
+	encoding := r.Header.Get("X-Encoding") == "true"
+	if d.features != nil && q.Get("paged") == "true" {
 		status, err := d.features.directoryPage(w, r, d)
 		if status != -1 {
 			return status, err
@@ -36,20 +37,19 @@ var resourceGetHandler = withUser(func(w http.ResponseWriter, r *http.Request, d
 		Expand:     true,
 		ReadHeader: d.server.TypeDetectionByHeader,
 		Checker:    d,
-		Content:    d.user.Perm.Download && r.URL.Query().Get("paged") != "true",
+		Content:    d.user.Perm.Download && q.Get("paged") != "true" && (!encoding || !d.user.Perm.Modify) && q.Get("checksum") == "",
 	})
 	if err != nil {
 		return errToStatus(err), err
 	}
 
-	encoding := r.Header.Get("X-Encoding")
 	if file.IsDir {
 		file.Sorting = d.user.Sorting
 		file.ApplySort()
 		return renderJSON(w, r, file)
-	} else if encoding == "true" {
+	} else if encoding {
 		if !d.user.Perm.Download {
-			return http.StatusAccepted, nil
+			return http.StatusForbidden, nil
 		}
 		if file.Type != "text" {
 			return renderJSON(w, r, file)
@@ -61,20 +61,15 @@ var resourceGetHandler = withUser(func(w http.ResponseWriter, r *http.Request, d
 		}
 		defer f.Close()
 
-		data, err := io.ReadAll(f)
-		if err != nil {
-			return http.StatusInternalServerError, err
-		}
-
 		w.Header().Set("Content-Type", "application/octet-stream")
 		w.WriteHeader(http.StatusOK)
-		_, err = w.Write(data)
+		_, err = io.CopyN(w, f, file.Size)
 		return 0, err
 	}
 
-	if checksum := r.URL.Query().Get("checksum"); checksum != "" {
+	if checksum := q.Get("checksum"); checksum != "" {
 		if !d.user.Perm.Download {
-			return http.StatusAccepted, nil
+			return http.StatusForbidden, nil
 		}
 
 		err := file.Checksum(checksum)
@@ -83,16 +78,16 @@ var resourceGetHandler = withUser(func(w http.ResponseWriter, r *http.Request, d
 		} else if err != nil {
 			return http.StatusInternalServerError, err
 		}
-
-		// do not waste bandwidth if we just want the checksum
-		file.Content = ""
 	}
 
+	if d.features != nil && !file.IsDir {
+		_ = d.features.mark(d, "recent", file.Path, false)
+	}
 	return renderJSON(w, r, file)
 })
 
 func resourceDeleteHandler(fileCache FileCache) handleFunc {
-	return withUser(func(_ http.ResponseWriter, r *http.Request, d *data) (int, error) {
+	return withUser(func(w http.ResponseWriter, r *http.Request, d *data) (int, error) {
 		if r.URL.Path == "/" || !d.user.Perm.Delete {
 			return http.StatusForbidden, nil
 		}
@@ -113,26 +108,26 @@ func resourceDeleteHandler(fileCache FileCache) handleFunc {
 			return errToStatus(err), err
 		}
 
-		err = d.store.Share.DeleteWithPathPrefix(file.Path, d.user.ID)
-		if err != nil {
-			log.Printf("WARNING: Error(s) occurred while deleting associated shares with file: %s", err)
+		// The durable recycle path preserves files and directories. API clients
+		// retain synchronous DELETE semantics; the app can request a queued job.
+		if d.features != nil {
+			if strings.Contains(r.Header.Get("Prefer"), "respond-async") {
+				j, e := d.features.submit(d, "trash", struct{ Path string }{r.URL.Path}, nil)
+				if e != nil {
+					return errToStatus(e), e
+				}
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.WriteHeader(http.StatusAccepted)
+				return renderJSON(w, r, j)
+			}
+			_, err = d.features.trash(r.Context(), d, r.URL.Path)
+			if err != nil {
+				return errToStatus(err), err
+			}
+			_ = delThumbs(r.Context(), fileCache, file)
+			return http.StatusNoContent, nil
 		}
-
-		// delete thumbnails
-		err = delThumbs(r.Context(), fileCache, file)
-		if err != nil {
-			return errToStatus(err), err
-		}
-
-		err = d.RunHook(func() error {
-			return files.GuardMutation(d.user.Fs, []string{r.URL.Path}, func() error { return d.user.Fs.RemoveAll(r.URL.Path) })
-		}, "delete", r.URL.Path, "", d.user)
-
-		if err != nil {
-			return errToStatus(err), err
-		}
-
-		return http.StatusNoContent, nil
+		return http.StatusServiceUnavailable, errors.New("recoverable deletion requires the persistent journal")
 	})
 }
 
@@ -150,32 +145,53 @@ func resourcePostHandler(fileCache FileCache) handleFunc {
 			return errToStatus(err), err
 		}
 
-		file, err := files.NewFileInfo(&files.FileOptions{
-			Fs:         d.user.Fs,
-			Path:       r.URL.Path,
-			Modify:     d.user.Perm.Modify,
-			Expand:     false,
-			ReadHeader: d.server.TypeDetectionByHeader,
-			Checker:    d,
-		})
-		if err == nil {
-			if r.URL.Query().Get("override") != "true" {
-				return http.StatusConflict, nil
-			}
-
-			// Permission for overwriting the file
-			if !d.user.Perm.Modify {
-				return http.StatusForbidden, nil
-			}
-
-			err = delThumbs(r.Context(), fileCache, file)
-			if err != nil {
+		expected, err := expectedVersion(r)
+		if err != nil {
+			return http.StatusBadRequest, err
+		}
+		if r.URL.Query().Get("conflict") == "keep-both" {
+			if _, err := d.user.Fs.Stat(r.URL.Path); err == nil {
+				next, e := keepBothPath(d.user.Fs, r.URL.Path)
+				if e != nil {
+					return errToStatus(e), e
+				}
+				if !d.Check(next) {
+					return http.StatusForbidden, nil
+				}
+				r.URL.Path = next
+				absent := files.FileVersion{}
+				expected = &absent
+			} else if !os.IsNotExist(err) {
 				return errToStatus(err), err
 			}
 		}
-
+		// Pin the authorization decision to what is actually on disk. A
+		// newly appeared file must not turn a create-only upload into a
+		// replacement between this check and taking the staging reservation.
+		current, err := files.Version(d.user.Fs, r.URL.Path)
+		if err != nil {
+			return errToStatus(err), err
+		}
+		if current.Exists {
+			if r.URL.Query().Get("override") != "true" {
+				return http.StatusConflict, nil
+			}
+			if !d.user.Perm.Modify {
+				return http.StatusForbidden, nil
+			}
+			file, err := files.NewFileInfo(&files.FileOptions{Fs: d.user.Fs, Path: r.URL.Path, Checker: d})
+			if err != nil {
+				return errToStatus(err), err
+			}
+			if err = delThumbs(r.Context(), fileCache, file); err != nil {
+				return errToStatus(err), err
+			}
+		}
+		if expected != nil && *expected != current {
+			return http.StatusConflict, files.ErrWriteConflict
+		}
 		err = runPublicationHook(d, "upload", r.URL.Path, func() error {
-			info, scan, writeErr := writeScannedFile(r.Context(), d.user.Fs, r.URL.Path, r.Body, d.settings.ClamAV, d.settings.FileMode, d.settings.DirMode)
+			info, scan, writeErr := writeDirectResource(r, d, &current)
 			if writeErr != nil {
 				return writeErr
 			}
@@ -191,6 +207,28 @@ func resourcePostHandler(fileCache FileCache) handleFunc {
 	})
 }
 
+// The runtime scans once inside the publication policy. Scanning here
+// first would duplicate clean scans and discard infected staging files
+// before the quarantine policy has a chance to retain them.
+func writeDirectResource(r *http.Request, d *data, expected *files.FileVersion) (os.FileInfo, ScanResult, error) {
+	path := r.URL.Path
+	body := contextReader{r.Context(), r.Body}
+	if d.features == nil {
+		return writeScannedFile(r.Context(), d.user.Fs, path, body, d.settings.ClamAV, d.settings.FileMode, d.settings.DirMode, expected)
+	}
+	info, err := files.AtomicWriteExpected(d.user.Fs, path, body, d.settings.FileMode, d.settings.DirMode, expected)
+	if err != nil {
+		return nil, ScanResult{}, err
+	}
+	record, err := d.features.security(d, path)
+	if err != nil || !record.Current || record.Version != files.VersionInfo(info) {
+		// A later edit can win immediately after commit. Never attribute a
+		// different version's scan status to this upload.
+		return info, ScanResult{Status: "unknown"}, nil
+	}
+	return info, record.Scan, nil
+}
+
 var resourcePutHandler = withUser(func(w http.ResponseWriter, r *http.Request, d *data) (int, error) {
 	if !d.user.Perm.Modify || !d.Check(r.URL.Path) {
 		return http.StatusForbidden, nil
@@ -201,26 +239,34 @@ var resourcePutHandler = withUser(func(w http.ResponseWriter, r *http.Request, d
 		return http.StatusMethodNotAllowed, nil
 	}
 
-	exists, err := afero.Exists(d.user.Fs, r.URL.Path)
+	current, err := files.Version(d.user.Fs, r.URL.Path)
 	if err != nil {
-		return http.StatusInternalServerError, err
+		return errToStatus(err), err
 	}
-	if !exists {
+	if !current.Exists {
 		return http.StatusNotFound, nil
 	}
 
+	expected, err := expectedVersion(r)
+	if err != nil {
+		return http.StatusBadRequest, err
+	}
+	if expected != nil && *expected != current {
+		return http.StatusConflict, files.ErrWriteConflict
+	}
 	err = runPublicationHook(d, "save", r.URL.Path, func() error {
-		info, writeErr := writeFile(d.user.Fs, r.URL.Path, r.Body, d.settings.FileMode, d.settings.DirMode)
+		info, scan, writeErr := writeDirectResource(r, d, &current)
 		if writeErr != nil {
 			return writeErr
 		}
 
+		w.Header().Set("Upload-Scan-State", scan.Status)
 		etag := fmt.Sprintf(`"%x%x"`, info.ModTime().UnixNano(), info.Size())
 		w.Header().Set("ETag", etag)
 		return nil
 	})
 
-	return errToStatus(err), err
+	return clamAVHTTPStatus(err), err
 })
 
 func resourcePatchHandler(fileCache FileCache) handleFunc {
@@ -260,6 +306,9 @@ func resourcePatchHandler(fileCache FileCache) handleFunc {
 			}
 			if rename {
 				dst = addVersionSuffix(dst, d.user.Fs)
+				if !d.Check(dst) {
+					return http.StatusForbidden, nil
+				}
 			}
 
 			if override && !d.user.Perm.Modify {
@@ -355,11 +404,10 @@ func addVersionSuffix(source string, afs afero.Fs) string {
 	return source
 }
 
-func writeFile(afs afero.Fs, dst string, in io.Reader, fileMode, dirMode fs.FileMode) (os.FileInfo, error) {
-	return files.AtomicWrite(afs, dst, in, fileMode, dirMode)
-}
-
 func delThumbs(ctx context.Context, fileCache FileCache, file *files.FileInfo) error {
+	if fileCache == nil {
+		return nil
+	}
 	for _, previewSizeName := range PreviewSizeNames() {
 		size, _ := ParsePreviewSize(previewSizeName)
 		if err := fileCache.Delete(ctx, previewCacheKey(file, size)); err != nil {
@@ -427,6 +475,9 @@ var resourceGetRecursiveHandler = withUser(func(w http.ResponseWriter, r *http.R
 		rootPath = "/"
 	}
 
+	if !d.Check(rootPath) {
+		return http.StatusForbidden, nil
+	}
 	// Make sure the root itself exists and is a directory.
 	info, err := d.user.Fs.Stat(rootPath)
 	if err != nil {
@@ -436,7 +487,11 @@ var resourceGetRecursiveHandler = withUser(func(w http.ResponseWriter, r *http.R
 		return http.StatusBadRequest, fmt.Errorf("path is not a directory")
 	}
 
-	entries := make([]RecursiveEntry, 0)
+	// Preserve the JSON array contract without buffering all descendants
+	// and a second copy of the complete serialized response.
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	encoder := json.NewEncoder(w)
+	started := false
 
 	err = afero.Walk(d.user.Fs, rootPath, func(fPath string, info os.FileInfo, err error) error {
 		// Walking a large tree is expensive, and every entry is stat'ed through
@@ -463,7 +518,15 @@ var resourceGetRecursiveHandler = withUser(func(w http.ResponseWriter, r *http.R
 			return nil
 		}
 
-		entries = append(entries, RecursiveEntry{
+		separator := ","
+		if !started {
+			started = true
+			separator = "["
+		}
+		if _, e := io.WriteString(w, separator); e != nil {
+			return e
+		}
+		return encoder.Encode(RecursiveEntry{
 			// afero.Walk joins paths with the OS separator, so on Windows fPath
 			// uses backslashes. The web API contract is forward slashes, so
 			// normalize it here (mirrors search/search.go).
@@ -473,24 +536,27 @@ var resourceGetRecursiveHandler = withUser(func(w http.ResponseWriter, r *http.R
 			ModTime: info.ModTime(),
 			IsDir:   info.IsDir(),
 		})
-		return nil
 	})
 	if err != nil {
 		// Once the request is done there is nobody left to answer, whatever the
 		// walk reported. Asking for a status here only produces a second header
 		// write on a connection that is already gone.
-		if r.Context().Err() != nil {
+		if started || r.Context().Err() != nil {
 			return 0, err
 		}
 		return http.StatusInternalServerError, err
 	}
-
-	return renderJSON(w, r, entries)
+	if !started {
+		return renderJSON(w, r, []RecursiveEntry{})
+	}
+	_, err = io.WriteString(w, "]")
+	return 0, err
 })
 
 type DiskUsageResponse struct {
-	Total uint64 `json:"total"`
-	Used  uint64 `json:"used"`
+	ProviderCapacityUnknown bool   `json:"providerCapacityUnknown,omitempty"`
+	Total                   uint64 `json:"total"`
+	Used                    uint64 `json:"used"`
 }
 
 var diskUsage = withUser(func(w http.ResponseWriter, r *http.Request, d *data) (int, error) {
@@ -514,6 +580,16 @@ var diskUsage = withUser(func(w http.ResponseWriter, r *http.Request, d *data) (
 		})
 	}
 
+	if backend := files.Backend(d.user.Fs); backend != nil {
+		var used uint64
+		if d.features != nil {
+			if view, e := d.features.storageView(d, d.user, false); e == nil {
+				used = uint64(view["usedBytes"].(int64))
+			}
+		}
+		total := uint64(max(0, d.user.QuotaBytes))
+		return renderJSON(w, r, &DiskUsageResponse{Total: total, Used: used, ProviderCapacityUnknown: d.user.QuotaBytes == 0})
+	}
 	usage, err := disk.UsageWithContext(r.Context(), fPath)
 	if err != nil {
 		return errToStatus(err), err

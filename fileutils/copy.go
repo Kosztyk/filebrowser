@@ -10,13 +10,9 @@ import (
 
 // Copy copies a file or folder from one place to another.
 func Copy(afs afero.Fs, src, dst string, fileMode, dirMode fs.FileMode) error {
-	if src = path.Clean("/" + src); src == "" {
-		return os.ErrNotExist
-	}
+	src = path.Clean("/" + src)
 
-	if dst = path.Clean("/" + dst); dst == "" {
-		return os.ErrNotExist
-	}
+	dst = path.Clean("/" + dst)
 
 	if src == "/" || dst == "/" {
 		// Prohibit copying from or to the virtual root directory.

@@ -90,6 +90,7 @@
       <div class="preview">
         <div v-if="isEpub" class="epub-reader">
           <vue-reader
+            :key="bookKey"
             :location="location"
             :url="previewUrl"
             :get-rendition="getRendition"
@@ -97,7 +98,8 @@
               requestCredentials: true,
             }"
             :epubOptions="{
-              allowPopups: true,
+              allowPopups: false,
+              allowScriptedContent: false,
             }"
             @update:location="locationChange"
           />
@@ -117,7 +119,7 @@
             <span>{{ size }}%</span>
           </div>
         </div>
-        <CsvViewer v-else-if="isCsv" :content="csvContent" :error="csvError" />
+        <CsvViewer v-else-if="isCsv" :content="csvContent" />
         <ExtendedImage
           v-else-if="fileStore.req?.type == 'image'"
           :src="previewUrl"
@@ -257,8 +259,16 @@ const bookKey = computed(() =>
     useFileStore().req?.url || window.location.pathname
   )
 );
-watch(bookKey, (key) => migrateBookPosition(key), { immediate: true });
+watch(
+  bookKey,
+  (key) => {
+    if (useFileStore().req?.extension?.toLowerCase() === ".epub")
+      migrateBookPosition(key);
+  },
+  { immediate: true }
+);
 const location = useStorage<string | number>(bookKey, 0, undefined, {
+  writeDefaults: false,
   serializer: { read: readBookPosition, write: (v) => JSON.stringify(v) },
 });
 const size = useStorage(
@@ -266,6 +276,7 @@ const size = useStorage(
   120,
   undefined,
   {
+    writeDefaults: false,
     serializer: {
       read: (v) => {
         const n = Number(v);
@@ -319,8 +330,9 @@ const hoverNav = ref<boolean>(false);
 const autoPlay = ref<boolean>(false);
 const previousRaw = ref<string>("");
 const nextRaw = ref<string>("");
-const csvContent = ref<ArrayBuffer | string>("");
-const csvError = ref<string>("");
+const csvContent = computed(
+  () => fileStore.req?.rawContent ?? fileStore.req?.content ?? ""
+);
 
 const player = ref<HTMLVideoElement | HTMLAudioElement | null>(null);
 
@@ -363,10 +375,6 @@ const previewUrl = computed(() => {
 
   if (fileStore.req.type === "image" && !fullSize.value) {
     return api.getPreviewURL(fileStore.req, "big");
-  }
-
-  if (isEpub.value) {
-    return api.getDownloadURL(fileStore.req, true);
   }
 
   return api.getDownloadURL(fileStore.req, true);
@@ -482,33 +490,8 @@ const updatePreview = async () => {
     autoPlay.value = false;
   }
 
-  if (fileStore.req?.archiveInnerPath) {
-    const innerParts = fileStore.req.archiveInnerPath
-      .split("/")
-      .filter(Boolean);
-    name.value = decodeURIComponent(
-      innerParts[innerParts.length - 1] || fileStore.req.name
-    );
-  } else {
-    const dirs = route.fullPath.split("/");
-    name.value = decodeURIComponent(dirs[dirs.length - 1]);
-  }
-
-  // Load CSV content if it's a CSV file
-  if (isCsv.value && fileStore.req) {
-    csvContent.value = "";
-    csvError.value = "";
-
-    if (fileStore.req.size > CSV_MAX_SIZE) {
-      csvError.value = t("files.csvTooLarge");
-    } else {
-      if (fileStore.req.rawContent != null) {
-        csvContent.value = fileStore.req.rawContent;
-      } else {
-        csvContent.value = fileStore.req.content ?? "";
-      }
-    }
-  }
+  // The API already returns the decoded name, including literal percent signs.
+  name.value = fileStore.req?.name || "";
 
   if (!listing.value) {
     try {
@@ -574,7 +557,7 @@ const toggleNavigation = throttle(function () {
   }
 
   navTimeout.value = window.setTimeout(() => {
-    showNav.value = false || hoverNav.value;
+    showNav.value = hoverNav.value;
     navTimeout.value = null;
   }, 1500);
 }, 500);

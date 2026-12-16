@@ -55,6 +55,20 @@
       {{ t("settings.lockPassword") }}
     </p>
 
+    <p v-if="!isDefault">
+      <label for="quotaBytes">Storage quota in bytes (0 = unlimited)</label
+      ><input
+        class="input input--block"
+        type="number"
+        min="0"
+        step="1"
+        id="quotaBytes"
+        v-model.number="user.quotaBytes"
+      /><small
+        >Includes live files, retained versions, recycle bin, incomplete uploads
+        and prepared downloads.</small
+      >
+    </p>
     <permissions v-model:perm="user.perm" />
     <commands v-if="enableExec" v-model:commands="user.commands" />
 

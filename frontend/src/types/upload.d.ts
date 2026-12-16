@@ -1,7 +1,19 @@
+type FileVersion = {
+  Exists: boolean;
+  Size: number;
+  Modified: string | number;
+  Mode: number;
+  Identity: string;
+  UID: number;
+  GID: number;
+};
 type Upload = {
+  expectedVersion?: FileVersion;
+  keepBoth?: boolean;
   id: string;
   status: string;
   serverID?: string;
+  expiresAt?: string;
   scan?: UploadScan;
   message?: string;
   canRetry?: boolean;
@@ -19,6 +31,9 @@ type Upload = {
 };
 
 interface UploadEntry {
+  modified?: string;
+  expectedVersion?: FileVersion;
+  keepBoth?: boolean;
   name: string;
   size: number;
   isDir: boolean;
@@ -45,6 +60,7 @@ interface ServerUpload {
   scan: UploadScan;
   message?: string;
   sha256?: string;
+  prefixSha256?: string;
   modified?: string;
   createdAt: string;
   updatedAt: string;

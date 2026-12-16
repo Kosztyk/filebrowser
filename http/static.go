@@ -2,6 +2,7 @@ package fbhttp
 
 import (
 	"compress/gzip"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -49,7 +50,6 @@ func handleWithStaticData(w http.ResponseWriter, _ *http.Request, d *data, fSys 
 		"ResizePreview":         d.server.ResizePreview,
 		"EnableExec":            d.server.EnableExec,
 		"TusSettings":           d.settings.Tus,
-		"ClamAVSettings":        d.settings.ClamAV,
 		"HideLoginButton":       d.settings.HideLoginButton,
 		"CollaboraEnabled":      d.collaboraConfig().Enabled && d.collaboraConfig().URL != "",
 		"ConvertXEnabled":       d.settings.ConvertX.Enabled && d.settings.ConvertX.URL != "",
@@ -69,12 +69,10 @@ func handleWithStaticData(w http.ResponseWriter, _ *http.Request, d *data, fSys 
 	}
 
 	if d.settings.AuthMethod == auth.MethodJSONAuth {
-		raw, err := d.store.Auth.Get(d.settings.AuthMethod)
-		if err != nil {
-			return http.StatusInternalServerError, err
+		auther, ok := auther.(*auth.JSONAuth)
+		if !ok {
+			return http.StatusInternalServerError, errors.New("invalid JSON authentication configuration")
 		}
-
-		auther := raw.(*auth.JSONAuth)
 
 		if auther.ReCaptcha != nil {
 			data["ReCaptcha"] = auther.ReCaptcha.Key != "" && auther.ReCaptcha.Secret != ""
@@ -88,7 +86,7 @@ func handleWithStaticData(w http.ResponseWriter, _ *http.Request, d *data, fSys 
 		return http.StatusInternalServerError, err
 	}
 
-	data["Json"] = template.JS(strings.ReplaceAll(string(b), `'`, `\'`))
+	data["Json"] = template.JS(b)
 
 	fileContents, err := fs.ReadFile(fSys, file)
 	if err != nil {
@@ -97,7 +95,14 @@ func handleWithStaticData(w http.ResponseWriter, _ *http.Request, d *data, fSys 
 		}
 		return http.StatusInternalServerError, err
 	}
-	index := template.Must(template.New("index").Delims("[{[", "]}]").Parse(string(fileContents)))
+	// Add the nonce to trusted build output only, before substituting any branding.
+	nonce := rand.Text()
+	w.Header().Set("Content-Security-Policy", pageCSP(d.collaboraConfig(), nonce, data["ReCaptcha"] == true))
+	html := strings.ReplaceAll(string(fileContents), "<script", `<script nonce="`+nonce+`"`)
+	index, err := template.New("index").Delims("[{[", "]}]").Parse(html)
+	if err != nil {
+		return http.StatusInternalServerError, err
+	}
 	err = index.Execute(w, data)
 	if err != nil {
 		return http.StatusInternalServerError, err
@@ -152,31 +157,35 @@ func getStaticHandlers(store *storage.Storage, server *settings.Server, assetsFs
 		}
 
 		f, err := assetsFs.Open(r.URL.Path + ".gz")
+		// Vite can skip compression for small chunks such as locale aliases.
+		plain := errors.Is(err, fs.ErrNotExist)
+		if plain {
+			f, err = assetsFs.Open(r.URL.Path)
+		}
 		if err != nil {
 			return http.StatusNotFound, err
 		}
 		defer f.Close()
 
-		acceptEncoding := r.Header.Get("Accept-Encoding")
-		if strings.Contains(acceptEncoding, "gzip") {
-			w.Header().Set("Content-Encoding", "gzip")
-			w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+		w.Header().Add("Vary", "Accept-Encoding")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; worker-src 'self' blob:; frame-ancestors 'self'")
+		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
 
-			if _, err := io.Copy(w, f); err != nil {
-				return http.StatusInternalServerError, err
+		var body io.Reader = f
+		if !plain {
+			if strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+				w.Header().Set("Content-Encoding", "gzip")
+			} else {
+				gzReader, err := gzip.NewReader(f)
+				if err != nil {
+					return http.StatusInternalServerError, err
+				}
+				defer gzReader.Close()
+				body = gzReader
 			}
-		} else {
-			gzReader, err := gzip.NewReader(f)
-			if err != nil {
-				return http.StatusInternalServerError, err
-			}
-			defer gzReader.Close()
-
-			w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
-
-			if _, err := io.Copy(w, gzReader); err != nil {
-				return http.StatusInternalServerError, err
-			}
+		}
+		if _, err := io.Copy(w, body); err != nil {
+			return http.StatusInternalServerError, err
 		}
 
 		return 0, nil

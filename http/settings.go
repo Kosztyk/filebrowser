@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/filebrowser/filebrowser/v2/rules"
@@ -13,23 +14,47 @@ import (
 )
 
 type settingsData struct {
-	Signup                bool                  `json:"signup"`
-	HideLoginButton       bool                  `json:"hideLoginButton"`
-	CreateUserDir         bool                  `json:"createUserDir"`
-	MinimumPasswordLength uint                  `json:"minimumPasswordLength"`
-	UserHomeBasePath      string                `json:"userHomeBasePath"`
-	Defaults              settings.UserDefaults `json:"defaults"`
-	AuthMethod            settings.AuthMethod   `json:"authMethod"`
-	Rules                 []rules.Rule          `json:"rules"`
-	Branding              settings.Branding     `json:"branding"`
-	Work                  settings.Work         `json:"work"`
-	Tus                   settings.Tus          `json:"tus"`
-	Collabora             settings.Collabora    `json:"collabora"`
-	ConvertX              settings.ConvertX     `json:"convertx"`
-	Erugo                 settings.Erugo        `json:"erugo"`
-	ClamAV                settings.ClamAV       `json:"clamav"`
-	Shell                 []string              `json:"shell"`
-	Commands              map[string][]string   `json:"commands"`
+	ObjectStorage         settings.ObjectStorage `json:"objectStorage"`
+	Signup                bool                   `json:"signup"`
+	HideLoginButton       bool                   `json:"hideLoginButton"`
+	CreateUserDir         bool                   `json:"createUserDir"`
+	MinimumPasswordLength uint                   `json:"minimumPasswordLength"`
+	UserHomeBasePath      string                 `json:"userHomeBasePath"`
+	Defaults              settings.UserDefaults  `json:"defaults"`
+	AuthMethod            settings.AuthMethod    `json:"authMethod"`
+	Rules                 []rules.Rule           `json:"rules"`
+	Branding              settings.Branding      `json:"branding"`
+	Work                  settings.Work          `json:"work"`
+	Product               settings.Product       `json:"product"`
+	Tus                   settings.Tus           `json:"tus"`
+	Collabora             settings.Collabora     `json:"collabora"`
+	ConvertX              settings.ConvertX      `json:"convertx"`
+	Erugo                 settings.Erugo         `json:"erugo"`
+	ClamAV                settings.ClamAV        `json:"clamav"`
+	Shell                 []string               `json:"shell"`
+	Commands              map[string][]string    `json:"commands"`
+}
+
+// Only the settings editor sees this placeholder. Never send it to an integration.
+const savedSecret = "********"
+
+func retainKey(key *string, current, nextURL, currentURL string) error {
+	if *key != savedSecret {
+		return nil
+	}
+	normalize := func(url string) string { return strings.TrimRight(strings.TrimSpace(url), "/") }
+	if current == "" || normalize(nextURL) != normalize(currentURL) {
+		return errors.New("re-enter the API key after changing the integration URL")
+	}
+	*key = current
+	return nil
+}
+
+func restoreSavedErugoKey(cfg *settings.Erugo, saved settings.Erugo) error {
+	if cfg.APIKey == savedSecret && (erugoShareEndpoint(*cfg) != erugoShareEndpoint(saved) || erugoReverseShareEndpoint(*cfg) != erugoReverseShareEndpoint(saved)) {
+		return errors.New("re-enter the Erugo API key after changing an endpoint")
+	}
+	return retainKey(&cfg.APIKey, saved.APIKey, cfg.URL, saved.URL)
 }
 
 var settingsGetHandler = withAdmin(func(w http.ResponseWriter, r *http.Request, d *data) (int, error) {
@@ -44,6 +69,8 @@ var settingsGetHandler = withAdmin(func(w http.ResponseWriter, r *http.Request, 
 		Rules:                 d.settings.Rules,
 		Branding:              d.settings.Branding,
 		Work:                  d.settings.Work.Effective(),
+		Product:               d.settings.Product.Effective(),
+		ObjectStorage:         d.settings.ObjectStorage.Effective(),
 		Tus:                   d.settings.Tus,
 		Collabora:             d.collaboraConfig(),
 		ConvertX:              d.settings.ConvertX,
@@ -53,6 +80,12 @@ var settingsGetHandler = withAdmin(func(w http.ResponseWriter, r *http.Request, 
 		Commands:              d.settings.Commands,
 	}
 
+	for _, secret := range []*string{&data.Collabora.WOPISecret, &data.ConvertX.APIKey, &data.Erugo.APIKey} {
+		if *secret != "" {
+			*secret = savedSecret
+		}
+	}
+	w.Header().Set("Cache-Control", "no-store")
 	return renderJSON(w, r, data)
 })
 
@@ -64,6 +97,21 @@ var settingsPutHandler = withAdmin(func(_ http.ResponseWriter, r *http.Request, 
 		return http.StatusBadRequest, err
 	}
 
+	if err := restoreSavedErugoKey(&req.Erugo, d.settings.Erugo); err != nil {
+		return http.StatusBadRequest, err
+	}
+	if err := retainKey(&req.ConvertX.APIKey, d.settings.ConvertX.APIKey, req.ConvertX.URL, d.settings.ConvertX.URL); err != nil {
+		return http.StatusBadRequest, err
+	}
+	if req.Collabora.WOPISecret == savedSecret {
+		req.Collabora.WOPISecret = d.collaboraConfig().WOPISecret
+	}
+	if e := req.ObjectStorage.Validate(); e != nil {
+		return http.StatusBadRequest, e
+	}
+	if e := req.Product.Validate(); e != nil {
+		return http.StatusBadRequest, e
+	}
 	if e := req.Work.Validate(); e != nil {
 		return http.StatusBadRequest, e
 	}
@@ -88,6 +136,8 @@ var settingsPutHandler = withAdmin(func(_ http.ResponseWriter, r *http.Request, 
 	d.settings.Branding = req.Branding
 	d.settings.Tus = req.Tus
 	d.settings.Work = req.Work.Effective()
+	d.settings.Product = req.Product.Effective()
+	d.settings.ObjectStorage = req.ObjectStorage.Effective()
 	req.Collabora.Configured = true
 	d.settings.Collabora = req.Collabora
 	req.ConvertX.Configured = true
@@ -125,7 +175,7 @@ var settingsClamAVTestHandler = withAdmin(func(w http.ResponseWriter, r *http.Re
 })
 
 var settingsConvertXTestHandler = withAdmin(func(w http.ResponseWriter, r *http.Request, d *data) (int, error) {
-	cfg := d.settings.ConvertX
+	var cfg settings.ConvertX
 
 	if r.Body != nil {
 		defer r.Body.Close()
@@ -135,6 +185,12 @@ var settingsConvertXTestHandler = withAdmin(func(w http.ResponseWriter, r *http.
 		}
 	}
 
+	if cfg == (settings.ConvertX{}) {
+		cfg = d.settings.ConvertX
+	}
+	if err := retainKey(&cfg.APIKey, d.settings.ConvertX.APIKey, cfg.URL, d.settings.ConvertX.URL); err != nil {
+		return http.StatusBadRequest, err
+	}
 	if err := testConvertXConnection(r.Context(), cfg); err != nil {
 		return http.StatusBadGateway, err
 	}

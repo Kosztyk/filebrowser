@@ -1,6 +1,7 @@
 package fileutils
 
 import (
+	"fmt"
 	"os"
 	"path"
 	"path/filepath"
@@ -120,5 +121,28 @@ func TestCopyAllowsInScopeSymlink(t *testing.T) {
 	}
 	if string(data) != "in-scope" {
 		t.Fatalf("unexpected copied content: %q", string(data))
+	}
+}
+
+func TestCopyManyReadOnlyFilesAndRejectDescendant(t *testing.T) {
+	fs := afero.NewMemMapFs()
+	if e := fs.MkdirAll("/in", 0755); e != nil {
+		t.Fatal(e)
+	}
+	for i := 0; i < 513; i++ {
+		if e := afero.WriteFile(fs, fmt.Sprintf("/in/%04d", i), []byte("data"), 0444); e != nil {
+			t.Fatal(e)
+		}
+	}
+	if e := Copy(fs, "/in", "/in/sub", 0644, 0755); e == nil {
+		t.Fatal("nested destination accepted")
+	}
+	if e := Copy(fs, "/in", "/out", 0644, 0755); e != nil {
+		t.Fatal(e)
+	}
+	for i := 0; i < 513; i++ {
+		if b, e := afero.ReadFile(fs, fmt.Sprintf("/out/%04d", i)); e != nil || string(b) != "data" {
+			t.Fatalf("missing file %d: %v", i, e)
+		}
 	}
 }

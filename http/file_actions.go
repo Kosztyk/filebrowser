@@ -5,18 +5,14 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io/fs"
 	"net/http"
 	"os"
 	gopath "path"
-	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/mholt/archives"
-	"github.com/spf13/afero"
 
 	fberrors "github.com/filebrowser/filebrowser/v2/errors"
 	"github.com/filebrowser/filebrowser/v2/files"
@@ -70,19 +66,15 @@ var clamAVPathScanHandler = withUser(func(w http.ResponseWriter, r *http.Request
 		return http.StatusForbidden, nil
 	}
 
-	// Manual folder scans can take longer than a reverse proxy timeout. The
-	// default path is asynchronous: return a job immediately and let the
-	// frontend poll for completion. A synchronous mode is retained for direct
-	// API callers that explicitly request it.
-	if strings.EqualFold(r.URL.Query().Get("sync"), "true") {
-		return runClamAVPathScanSync(w, r, d, requestedPath)
-	}
-
 	if d.features != nil {
 		j, e := d.features.submit(d, "scan", struct{ Path string }{requestedPath}, nil)
 		if e != nil {
 			return errToStatus(e), e
 		}
+		if strings.EqualFold(r.URL.Query().Get("sync"), "true") {
+			return awaitSubmittedJob(w, r, d, j)
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.WriteHeader(http.StatusAccepted)
 		return renderJSON(w, r, clamAVPathScanResponse{JobID: j.ID, Status: "running", Path: requestedPath})
 	}
@@ -111,21 +103,13 @@ var archiveCreateHandler = withUser(func(w http.ResponseWriter, r *http.Request,
 	}
 
 	request := archiveCreateRequest{Format: "zip"}
-	if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+	if err := decodeBody(w, r, &request); err != nil {
 		return http.StatusBadRequest, err
 	}
 
 	plan, status, err := prepareArchiveCreatePlan(request, d)
 	if err != nil {
 		return status, err
-	}
-
-	if strings.EqualFold(r.URL.Query().Get("sync"), "true") {
-		response, err := runArchiveCreateSync(r.Context(), d, plan)
-		if err != nil {
-			return errToStatus(err), err
-		}
-		return renderJSON(w, r, response)
 	}
 
 	if d.features != nil {
@@ -136,6 +120,10 @@ var archiveCreateHandler = withUser(func(w http.ResponseWriter, r *http.Request,
 		if e != nil {
 			return errToStatus(e), e
 		}
+		if strings.EqualFold(r.URL.Query().Get("sync"), "true") {
+			return awaitSubmittedJob(w, r, d, j)
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.WriteHeader(http.StatusAccepted)
 		return renderJSON(w, r, archiveCreateResponse{JobID: j.ID, Status: "running", Destination: plan.Destination, Format: strings.TrimPrefix(plan.Extension, ".")})
 	}
@@ -157,27 +145,6 @@ var archiveCreateJobStatusHandler = withUser(func(w http.ResponseWriter, r *http
 	}
 	return http.StatusServiceUnavailable, nil
 })
-
-func runClamAVPathScanSync(w http.ResponseWriter, r *http.Request, d *data, requestedPath string) (int, error) {
-	scanned, threat, err := scanExistingPathWithClamAV(r.Context(), d, requestedPath)
-	if threat != nil {
-		response := clamAVPathScanResponse{
-			Status:   "infected",
-			Message:  manualClamAVThreatMessage(threat),
-			Path:     requestedPath,
-			Scanned:  scanned,
-			Infected: true,
-			Threat:   cleanClamAVMessage(threat.Threat, threat.FileName),
-			Done:     true,
-		}
-		return renderJSON(w, r, response)
-	}
-	if err != nil {
-		return clamAVHTTPStatus(err), err
-	}
-
-	return renderJSON(w, r, cleanClamAVPathScanResponse(requestedPath, scanned))
-}
 
 func cleanClamAVPathScanResponse(requestedPath string, scanned int) clamAVPathScanResponse {
 	message := fmt.Sprintf("Security scan completed. No malware was found in %q.", requestedPath)
@@ -250,6 +217,10 @@ func prepareArchiveCreatePlan(request archiveCreateRequest, d *data) (*archiveCr
 		}
 	}
 
+	if !d.Check(destination) {
+		return nil, http.StatusForbidden, fberrors.ErrPermissionDenied
+	}
+
 	return &archiveCreatePlan{
 		Paths:       paths,
 		Destination: destination,
@@ -267,102 +238,8 @@ func newFileActionJobID() string {
 	return hex.EncodeToString(bytes)
 }
 
-func scanExistingPathWithClamAV(ctx context.Context, d *data, scanPath string) (int, *clamAVThreatError, error) {
-	cfg := d.settings.ClamAV
-	if strings.TrimSpace(cfg.URL) == "" {
-		return 0, nil, &clamAVServiceError{Message: "no ClamAV URL is configured"}
-	}
-
-	info, err := d.user.Fs.Stat(scanPath)
-	if err != nil {
-		return 0, nil, err
-	}
-
-	scanned := 0
-	scanFile := func(filePath string) error {
-		if !d.Check(filePath) {
-			return nil
-		}
-
-		file, openErr := d.user.Fs.Open(filePath)
-		if openErr != nil {
-			return openErr
-		}
-		defer file.Close()
-
-		if e := ctx.Err(); e != nil {
-			return e
-		}
-		scanned++
-		reportJobProgress(ctx, 1, 0)
-		return scanWithClamAV(ctx, cfg, strings.TrimPrefix(filePath, "/"), file)
-	}
-
-	if !info.IsDir() {
-		err = scanFile(scanPath)
-		if err != nil {
-			var threat *clamAVThreatError
-			if errors.As(err, &threat) {
-				return scanned, threat, nil
-			}
-			return scanned, nil, err
-		}
-		return scanned, nil, nil
-	}
-
-	err = afero.Walk(d.user.Fs, scanPath, func(filePath string, info fs.FileInfo, walkErr error) error {
-		if e := ctx.Err(); e != nil {
-			return e
-		}
-		if walkErr != nil {
-			return walkErr
-		}
-		if filePath == scanPath {
-			return nil
-		}
-		if !d.Check(filePath) {
-			if info != nil && info.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if info == nil || info.IsDir() {
-			return nil
-		}
-		return scanFile(filePath)
-	})
-	if err != nil {
-		var threat *clamAVThreatError
-		if errors.As(err, &threat) {
-			return scanned, threat, nil
-		}
-		return scanned, nil, err
-	}
-
-	return scanned, nil, nil
-}
-
-func manualClamAVThreatMessage(threat *clamAVThreatError) string {
-	fileName := strings.TrimSpace(threat.FileName)
-	if fileName == "" {
-		fileName = "selected file"
-	}
-
-	threatName := cleanClamAVMessage(threat.Threat, fileName)
-	details := cleanClamAVMessage(threat.Details, fileName)
-
-	switch {
-	case threatName != "":
-		return fmt.Sprintf("Security scan found malware in %q. Threat: %s. No files were modified or removed.", fileName, threatName)
-	case details != "":
-		return fmt.Sprintf("Security scan found malware in %q. Scanner details: %s. No files were modified or removed.", fileName, details)
-	default:
-		return fmt.Sprintf("Security scan found malware in %q. No files were modified or removed.", fileName)
-	}
-}
-
 func cleanArchiveCreateItems(items []string, d *data) ([]string, error) {
-	if len(items) == 0 {
+	if len(items) == 0 || int64(len(items)) > d.settings.Work.Effective().ArchiveEntries {
 		return nil, fberrors.ErrInvalidRequestParams
 	}
 
@@ -442,20 +319,27 @@ func createArchiveFromPaths(ctx context.Context, d *data, paths []string, destin
 	if err := d.user.Fs.MkdirAll(gopath.Dir(destination), d.settings.DirMode); err != nil {
 		return 0, err
 	}
-	if !overwrite {
-		if _, err := d.user.Fs.Stat(destination); err == nil {
-			return 0, os.ErrExist
+	token := newFileActionJobID()
+	if f, id := jobForContext(ctx); f != nil {
+		token = "archive-" + id
+		if e := files.InternalFs(d.user.Fs).Remove(filesStagePath(destination, token)); e != nil && !os.IsNotExist(e) {
+			return 0, e
 		}
 	}
-
-	staged, out, err := files.NewStagedFile(d.user.Fs, destination, newFileActionJobID(), d.settings.FileMode, d.settings.DirMode)
+	staged, out, err := files.NewStagedFile(d.user.Fs, destination, token, d.settings.FileMode, d.settings.DirMode)
 	if err != nil {
 		return 0, err
 	}
 	defer func() { _ = staged.Abort() }()
 	defer out.Close()
 
-	if err := archiver.Archive(ctx, out, allFiles); err != nil {
+	if staged.Before.Exists && !overwrite {
+		return 0, os.ErrExist
+	}
+	if staged.Before.Exists && !d.user.Perm.Modify {
+		return 0, os.ErrPermission
+	}
+	if err := writeArchive(ctx, archiver, out, allFiles); err != nil {
 		return 0, err
 	}
 
@@ -474,7 +358,7 @@ func createArchiveFromPaths(ctx context.Context, d *data, paths []string, destin
 			return 0, e
 		}
 		fresh, e := f.jobData(j)
-		if e != nil || !fresh.user.Perm.Create || !fresh.Check(destination) {
+		if e != nil || !fresh.user.Perm.Create || !fresh.user.Perm.Download || !fresh.Check(destination) || (staged.Before.Exists && !fresh.user.Perm.Modify) {
 			return 0, os.ErrPermission
 		}
 		if expected, ok := j.Versions[destination]; !ok || expected != staged.Before {

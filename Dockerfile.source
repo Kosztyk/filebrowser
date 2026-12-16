@@ -1,44 +1,52 @@
-# Build the customized application from this source tree.
+# Standard Compose build. Both stages compile from the files inside the repository.
 FROM --platform=$BUILDPLATFORM node:26.13.0-alpine3.24@sha256:c6ad9e9c1d80f6eb607c26b4b0a132ff7a2344fad1c78ea3baa2a7d4c8de6d94 AS frontend
 WORKDIR /src/frontend
+ENV CI=1
 RUN npm install --global pnpm@12.16.1
 COPY frontend/package.json frontend/pnpm-lock.yaml frontend/pnpm-workspace.yaml ./
 COPY frontend/patches/ ./patches/
 RUN pnpm install --frozen-lockfile
 COPY frontend/ ./
-RUN pnpm run build
+RUN mkdir -p dist && pnpm run build && test -s dist/index.html
 
-FROM --platform=$BUILDPLATFORM golang:1.27.3-alpine3.24@sha256:d200d2dd76b03a99b52651fd1325aff7dcd35422c35c01bac56571b0507f3deb AS backend
+FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine3.24@sha256:73ccbb50bd7aee45389a12248d61e76f144a841429551fd6208201b535b09868 AS backend
 WORKDIR /src
 COPY go.mod go.sum ./
-RUN go mod download
-COPY . .
-COPY --from=frontend /src/frontend/dist ./frontend/dist
+RUN go mod download && go mod verify
+# Keep the release marker distinct from the version/ directory on macOS and Windows.
+# Separate COPY steps identify missing files before the compiler runs.
+COPY VERSION.txt ./VERSION.txt
+COPY version/version.go ./version/version.go
+COPY . ./
+RUN test -s version/version.go || { echo "ERROR: version/version.go is empty" >&2; exit 1; }
+RUN test "$(tr -d '\r' < VERSION.txt)" = 4.0.2 || { echo "ERROR: expected 4.0.2 in VERSION.txt" >&2; exit 1; }
+RUN for stale in http/upload_cache_memory.go http/upload_cache_memory_test.go http/upload_cache_redis.go; do \
+      if [ -e "$stale" ]; then echo "Unexpected obsolete input $stale. Extract in a new directory." >&2; exit 1; fi; \
+    done
+COPY runtime/init/fb-init.go /helper/fb-init.go
+ARG SOURCE_SHA=untracked
 ARG TARGETOS
 ARG TARGETARCH
 ARG TARGETVARIANT
 RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH GOARM=${TARGETVARIANT#v} \
-    go build -buildvcs=false -trimpath -ldflags="-s -w -X github.com/filebrowser/filebrowser/v2/version.Version=$(cat VERSION)" -o /out/filebrowser .
-
-FROM alpine:3.24.3@sha256:be2656061b536c1883c4034790e21d0a09c5aaaf51968b89368a3c0371ea2c9a AS fetcher
-RUN apk --no-cache add ca-certificates mailcap tini-static && \
-    wget -O /JSON.sh https://raw.githubusercontent.com/dominictarr/JSON.sh/0d5e5c77365f63809bf6e77ef44a1f34b0e05840/JSON.sh
+    go build -buildvcs=false -trimpath -ldflags="-s -w -buildid=" -o /out/fb-init /helper/fb-init.go
+COPY --from=frontend /src/frontend/dist ./frontend/dist
+RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH GOARM=${TARGETVARIANT#v} \
+    go build -mod=readonly -buildvcs=false -trimpath \
+    -ldflags="-s -w -X github.com/filebrowser/filebrowser/v2/version.Version=$(tr -d '\r' < VERSION.txt) -X github.com/filebrowser/filebrowser/v2/version.CommitSHA=docker-source -X github.com/filebrowser/filebrowser/v2/version.SourceSHA=${SOURCE_SHA}" \
+    -o /out/filebrowser .
 
 FROM busybox:1.38.0-musl@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6
-ENV UID=1000 GID=1000
-RUN addgroup -g $GID user && adduser -D -u $UID -G user user
-COPY --from=backend --chown=user:user /out/filebrowser /bin/filebrowser
-COPY --chown=user:user docker/common/ /
-COPY --chown=user:user docker/alpine/ /
-COPY --from=fetcher /sbin/tini-static /bin/tini
-COPY --from=fetcher /JSON.sh /JSON.sh
-COPY --from=fetcher /etc/ca-certificates.conf /etc/ca-certificates.conf
-COPY --from=fetcher /etc/ca-certificates /etc/ca-certificates
-COPY --from=fetcher /etc/mime.types /etc/mime.types
-COPY --from=fetcher /etc/ssl /etc/ssl
-RUN mkdir -p /config /database /srv && chown -R user:user /config /database /srv && chmod +x /healthcheck.sh /init.sh
-HEALTHCHECK --start-period=2s --interval=5s --timeout=3s CMD /healthcheck.sh
-USER user
-VOLUME /srv /config /database
+ENV UID=1000 GID=1000 HOME=/config ZONEINFO=/etc/zoneinfo.zip
+RUN addgroup -g 1000 user && adduser -D -u 1000 -G user user && \
+    mkdir -p /config /database /srv /tmp && chown 1000:1000 /config /database /srv && chmod 1777 /tmp
+COPY --from=backend /out/filebrowser /out/fb-init /bin/
+COPY docker/common/defaults/settings.json /defaults/settings.json
+COPY runtime/etc/mime.types /etc/mime.types
+COPY --from=backend /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=backend /usr/local/go/lib/time/zoneinfo.zip /etc/zoneinfo.zip
+USER 1000:1000
+VOLUME ["/srv", "/database", "/config"]
 EXPOSE 80
-ENTRYPOINT ["tini", "--", "/init.sh"]
+HEALTHCHECK --start-period=10s --interval=10s --timeout=3s --retries=5 CMD ["/bin/fb-init", "health"]
+ENTRYPOINT ["/bin/fb-init"]

@@ -21,7 +21,14 @@
 
             <tr v-for="link in links" :key="link.hash">
               <td>
-                <a :href="buildLink(link)" target="_blank">{{ link.path }}</a>
+                <a
+                  v-if="buildLink(link)"
+                  :href="buildLink(link)"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  >{{ link.path }}</a
+                >
+                <span v-else>{{ link.path }}</span>
               </td>
               <td>
                 <template v-if="link.expire !== 0">{{
@@ -43,6 +50,7 @@
               <td class="small">
                 <button
                   class="action copy-clipboard"
+                  :disabled="!buildLink(link)"
                   :aria-label="t('buttons.copyToClipboard')"
                   :title="t('buttons.copyToClipboard')"
                   @click="copyToClipboard(buildLink(link))"
@@ -107,26 +115,13 @@ onMounted(async () => {
   }
 });
 
-const copyToClipboard = (text: string) => {
-  copy({ text }).then(
-    () => {
-      // clipboard successfully set
-      $showSuccess(t("success.linkCopied"));
-    },
-    () => {
-      // clipboard write failed
-      copy({ text }, { permission: true }).then(
-        () => {
-          // clipboard successfully set
-          $showSuccess(t("success.linkCopied"));
-        },
-        (e) => {
-          // clipboard write failed
-          $showError(e);
-        }
-      );
-    }
-  );
+const copyToClipboard = async (text: string) => {
+  try {
+    await copy({ text });
+    $showSuccess(t("success.linkCopied"));
+  } catch (error) {
+    $showError(error as Error);
+  }
 };
 
 const deleteLink = async (event: Event, link: any) => {
@@ -134,11 +129,11 @@ const deleteLink = async (event: Event, link: any) => {
 
   layoutStore.showHover({
     prompt: "share-delete",
-    confirm: () => {
+    confirm: async () => {
       layoutStore.closeHovers();
 
       try {
-        api.remove(link.hash);
+        await api.remove(link.hash);
         links.value = links.value.filter((item) => item.hash !== link.hash);
         $showSuccess(t("settings.shareDeleted"));
       } catch (err) {

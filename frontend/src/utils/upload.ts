@@ -2,54 +2,12 @@ import { useLayoutStore } from "@/stores/layout";
 import { useUploadStore } from "@/stores/upload";
 import url from "@/utils/url";
 import { files as api } from "@/api";
+import { productSend } from "@/api/product";
 import { removePrefix } from "@/api/utils";
 
-/**
- * The path used to detect conflicts against the server's recursive listing.
- *
- * It MUST be the raw, un-encoded path relative to the destination:
- *  - `fullPath` is set for folder uploads and drag & drop (e.g. "sub/file.txt").
- *  - `name` is the leaf for every other case (copy/move/paste/single upload),
- *    which is always a flat top-level entry.
- *
- * We never key on `item.to`: it is URL-encoded (`dest + encodeURIComponent(name)`)
- * and would miss conflicts for any name with encodable characters (spaces, "#",
- * non-ASCII, ...), surfacing a raw 409 error instead of the conflict modal.
- * @param item
- */
+// Compare unencoded names. Only a folder upload has a relative subpath.
 function conflictKey(item: UploadEntry): string {
   return (item.fullPath || item.name).replace(/^\/+/, "");
-}
-
-type ServerConflictEntry = {
-  path: string;
-  name: string;
-  size: number;
-  modified: string;
-};
-
-async function fetchConflictEntries(
-  basePath: string,
-  recursive: boolean
-): Promise<ServerConflictEntry[]> {
-  if (recursive) {
-    return await api.fetchAll(basePath);
-  }
-
-  const destination = await api.fetch(basePath);
-  return destination.items ?? [];
-}
-
-/**
- * Whether any entry lands below the destination rather than directly in it.
- * Only then does conflict detection need the whole destination tree.
- */
-function hasNestedEntries(files: UploadList): boolean {
-  return files.some((file) => conflictKey(file).includes("/"));
-}
-
-function conflictPath(entry: ServerConflictEntry): string {
-  return entry.path.replace(/\\/g, "/");
 }
 
 function decodePath(path: string): string {
@@ -65,46 +23,8 @@ function decodePath(path: string): string {
     .join("/");
 }
 
-function buildConflictMap(
-  serverEntries: ServerConflictEntry[],
-  basePath: string,
-  includeDirectories: boolean
-): Map<string, ServerConflictEntry> {
-  const serverMap = new Map<string, ServerConflictEntry>();
-  const normBase = decodePath(removePrefix(basePath)).replace(/\/+$/, "");
-  for (const entry of serverEntries) {
-    // A Windows server may return OS-native backslash separators; normalize to
-    // forward slashes so the prefix strip and key lookup line up.
-    const path = conflictPath(entry);
-    const key = includeDirectories
-      ? entry.name
-      : path.startsWith(normBase)
-        ? path.slice(normBase.length)
-        : path;
-    serverMap.set(key.replace(/^\/+/, ""), entry);
-  }
-
-  return serverMap;
-}
-
-/**
- * Return the entries from `files` that already exist under `basePath` on the
- * server, so the caller can prompt the user to overwrite/rename/skip.
- *
- * Directory handling differs by action, hence `includeDirectories`:
- *  - Upload (false): existing folders are silently merged, so only files count.
- *  - Copy/move (true): these move flat top-level selections, so a same-named
- *    direct child is the only preflight conflict the backend will reject.
- *
- * The destination tree is only walked recursively when an entry actually lands
- * below the destination (a folder upload). Walking it for a flat upload made
- * pressing Upload wait on a full server-side walk of the whole subtree before
- * a single byte was sent, which reads as a frozen UI on a large destination.
- *
- * @param files              - flat upload list to check
- * @param basePath           - server destination path (e.g. "/files/uploads/")
- * @param includeDirectories - report directories as conflicts (copy/move)
- */
+// Uploads use exact-path batches with version checks. Copy and move only
+// need the direct children of the destination, including directories.
 export async function checkConflict(
   files: UploadList,
   basePath: string,
@@ -112,33 +32,58 @@ export async function checkConflict(
 ): Promise<ConflictingResource[]> {
   if (files.length === 0) return [];
 
-  const recursive = !includeDirectories && hasNestedEntries(files);
-
-  let serverEntries: ServerConflictEntry[];
-  try {
-    serverEntries = await fetchConflictEntries(basePath, recursive);
-  } catch {
-    // The destination doesn't exist yet, so nothing can conflict.
-    return [];
+  if (!includeDirectories) {
+    const conflicts: ConflictingResource[] = [];
+    const root = decodePath(removePrefix(basePath)).replace(/\/+$/, "");
+    for (let start = 0; start < files.length; start += 200) {
+      const batch = files
+        .slice(start, start + 200)
+        .map((entry, index) => ({ entry, index: start + index }))
+        .filter(({ entry }) => !entry.isDir);
+      if (!batch.length) continue;
+      const contexts = await productSend<any[]>("conflicts/", {
+        paths: batch.map(({ entry }) => root + "/" + conflictKey(entry)),
+      });
+      if (!contexts || contexts.length !== batch.length)
+        throw new Error("Incomplete destination check. Please try again.");
+      for (let n = 0; n < batch.length; n++) {
+        const { entry, index } = batch[n],
+          server = contexts[n];
+        if (!server?.version)
+          throw new Error("Missing file version. Please try again.");
+        entry.expectedVersion = server.version;
+        if (!server.exists || server.isDir) continue;
+        conflicts.push({
+          index,
+          name: server.path,
+          origin: { lastModified: entry.file?.lastModified, size: entry.size },
+          dest: { lastModified: server.modified, size: server.size },
+          checked: ["origin"],
+          isSmallerOnServer: entry.size > server.size,
+          entry,
+          version: server.version,
+          historyCount: server.historyCount,
+        });
+      }
+    }
+    return conflicts;
   }
-
-  const serverMap = buildConflictMap(
-    serverEntries,
-    basePath,
-    includeDirectories
+  const destination = await api.fetch(basePath);
+  const serverMap = new Map(
+    (destination.items ?? []).map((item) => [item.name, item])
   );
-
   const conflicts: ConflictingResource[] = [];
   files.forEach((file, index) => {
-    if (file.isDir && !includeDirectories) return; // see directory note above
-
     const server = serverMap.get(conflictKey(file));
     if (!server) return;
 
     conflicts.push({
       index,
-      name: conflictPath(server),
-      origin: { lastModified: file.file?.lastModified, size: file.size },
+      name: server.path.replace(/\\/g, "/"),
+      origin: {
+        lastModified: file.file?.lastModified ?? file.modified,
+        size: file.size,
+      },
       dest: { lastModified: server.modified, size: server.size },
       checked: ["origin"],
       isSmallerOnServer: file.size > server.size,
@@ -283,7 +228,8 @@ export function handleFiles(
       file.name,
       file.file ?? null,
       file.overwrite || overwrite,
-      type
+      type,
+      { expectedVersion: file.expectedVersion, keepBoth: file.keepBoth }
     );
   }
 }

@@ -3,14 +3,15 @@ package fbhttp
 import (
 	"context"
 	"errors"
-	"github.com/filebrowser/filebrowser/v2/files"
-	"github.com/filebrowser/filebrowser/v2/settings"
-	"github.com/shirou/gopsutil/v4/disk"
-	"github.com/spf13/afero"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/filebrowser/filebrowser/v2/files"
+	"github.com/filebrowser/filebrowser/v2/settings"
+	"github.com/shirou/gopsutil/v4/disk"
+	"github.com/spf13/afero"
 )
 
 type extractionWork struct {
@@ -18,13 +19,13 @@ type extractionWork struct {
 	Override                 bool
 }
 type extractionBudget struct {
-	ctx            context.Context
-	limits         settings.Work
-	bytes, entries int64
-	d              *data
+	ctx                                context.Context
+	limits                             settings.Work
+	bytes, entries, declared, metadata int64
+	d                                  *data
 }
 
-func (b *extractionBudget) entry(path string) error {
+func (b *extractionBudget) entry(path string, info os.FileInfo) error {
 	if e := b.ctx.Err(); e != nil {
 		return e
 	}
@@ -32,12 +33,26 @@ func (b *extractionBudget) entry(path string) error {
 	if b.entries > b.limits.ArchiveEntries {
 		return errors.New("archive entry-count budget exceeded")
 	}
-	if len(strings.Split(path, "/")) > b.limits.ArchiveDepth {
+	b.metadata += int64(len(path)) + 512
+	if b.metadata > archiveMetadataLimit {
+		return errors.New("archive metadata budget exceeded")
+	}
+	name := strings.TrimRight(strings.ReplaceAll(path, "\\", "/"), "/")
+	if strings.Count(name, "/")+1 > b.limits.ArchiveDepth {
 		return errors.New("archive depth budget exceeded")
+	}
+	if info != nil && !info.IsDir() {
+		if info.Size() < 0 || info.Size() > b.limits.ArchiveBytes-b.declared {
+			return errors.New("archive expanded-size budget exceeded")
+		}
+		b.declared += info.Size()
 	}
 	return nil
 }
 func checkFreeSpace(d *data, path string, needed, reserve int64) error {
+	if files.IsVirtual(d.user.Fs) {
+		return files.BackendCapacity(d.user.Fs, needed, uint64(max(0, reserve)))
+	}
 	base := files.BasePath(d.user.Fs)
 	if base == nil {
 		return nil
@@ -73,6 +88,9 @@ func (r extractionReader) Read(p []byte) (int, error) {
 	if e := r.b.ctx.Err(); e != nil {
 		return 0, e
 	}
+	if len(p) == 0 {
+		return 0, nil
+	}
 	remaining := r.b.limits.ArchiveBytes - r.b.bytes
 	if remaining <= 0 {
 		var one [1]byte
@@ -85,8 +103,10 @@ func (r extractionReader) Read(p []byte) (int, error) {
 	if int64(len(p)) > remaining {
 		p = p[:remaining]
 	}
-	if e := checkFreeSpace(r.b.d, r.path, int64(len(p)), r.b.limits.ReserveBytes); e != nil {
-		return 0, e
+	if r.path != "" {
+		if e := checkFreeSpace(r.b.d, r.path, int64(len(p)), r.b.limits.ReserveBytes); e != nil {
+			return 0, e
+		}
 	}
 	n, e := r.r.Read(p)
 	r.b.bytes += int64(n)

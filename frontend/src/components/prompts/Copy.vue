@@ -61,7 +61,7 @@ import { useAuthStore } from "@/stores/auth";
 import FileList from "./FileList.vue";
 import { files as api } from "@/api";
 import buttons from "@/utils/buttons";
-import * as upload from "@/utils/upload";
+import { runFileAction, selectedItems } from "@/utils/fileActions";
 import { removePrefix } from "@/api/utils";
 
 export default {
@@ -83,80 +83,34 @@ export default {
     ...mapActions(useLayoutStore, ["showHover", "closeHovers"]),
     copy: async function (event) {
       event.preventDefault();
-      const items = [];
-
-      // Create a new promise for each file.
-      for (const item of this.selected) {
-        items.push({
-          from: this.req.items[item].url,
-          to: this.dest + encodeURIComponent(this.req.items[item].name),
-          name: this.req.items[item].name,
-          size: this.req.items[item].size,
-          isDir: this.req.items[item].isDir,
-          modified: this.req.items[item].modified,
-          overwrite: false,
-          rename: this.$route.path === this.dest,
-        });
-      }
-
-      const action = async (overwrite, rename) => {
-        buttons.loading("copy");
-
-        await api
-          .copy(items, overwrite, rename)
-          .then(() => {
+      const destination = this.dest;
+      const items = selectedItems(
+        this.req.items,
+        this.selected,
+        destination,
+        this.$route.path === destination
+      );
+      await runFileAction(
+        "copy",
+        items,
+        destination,
+        this,
+        async (selected) => {
+          buttons.loading("copy");
+          try {
+            await api.copy(selected);
             buttons.success("copy");
-            this.preselect = removePrefix(items[0].to);
-
-            if (this.$route.path === this.dest) {
-              this.reload = true;
-
-              return;
-            }
-
-            if (this.user.redirectAfterCopyMove)
-              this.$router.push({ path: this.dest });
-          })
-          .catch((e) => {
+            this.preselect = removePrefix(selected[0].to);
+            if (this.$route.path === destination) this.reload = true;
+            else if (this.user.redirectAfterCopyMove)
+              this.$router.push({ path: destination });
+          } catch (error) {
             buttons.done("copy");
-            this.$showError(e);
-          });
-      };
-
-      const conflict = await upload.checkConflict(items, this.dest, true);
-
-      if (conflict.length > 0) {
-        this.showHover({
-          prompt: "resolve-conflict",
-          props: {
-            conflict: conflict,
-          },
-          confirm: (event, result) => {
-            event.preventDefault();
-            this.closeHovers();
-            for (let i = result.length - 1; i >= 0; i--) {
-              const item = result[i];
-              if (item.checked.length == 2) {
-                items[item.index].rename = true;
-              } else if (
-                item.checked.length == 1 &&
-                item.checked[0] == "origin"
-              ) {
-                items[item.index].overwrite = true;
-              } else {
-                items.splice(item.index, 1);
-              }
-            }
-            if (items.length > 0) {
-              action();
-            }
-          },
-        });
-
-        return;
-      }
-
-      action(false, false);
+            throw error;
+          }
+        },
+        this.$showError
+      );
     },
   },
 };

@@ -94,19 +94,11 @@ func openArchive(ctx context.Context, archivePath string, d *data) (*archiveOpen
 		return nil, fberrors.ErrPermissionDenied
 	}
 
-	file, err := files.NewFileInfo(&files.FileOptions{
-		Fs:         d.user.Fs,
-		Path:       archivePath,
-		Modify:     false,
-		Expand:     true,
-		ReadHeader: d.server.TypeDetectionByHeader,
-		Checker:    d,
-		Content:    false,
-	})
+	info, err := d.user.Fs.Stat(archivePath)
 	if err != nil {
 		return nil, err
 	}
-	if file.IsDir || file.Type != "archive" {
+	if !info.Mode().IsRegular() || !files.IsArchiveName(archivePath) {
 		return nil, fmt.Errorf("resource is not a supported archive: %w", fberrors.ErrInvalidRequestParams)
 	}
 
@@ -115,7 +107,7 @@ func openArchive(ctx context.Context, archivePath string, d *data) (*archiveOpen
 		return nil, err
 	}
 
-	format, stream, err := archives.Identify(ctx, file.Name, f)
+	format, stream, err := archives.Identify(ctx, info.Name(), f)
 	if err != nil {
 		_ = f.Close()
 		return nil, err
@@ -134,25 +126,17 @@ func openArchive(ctx context.Context, archivePath string, d *data) (*archiveOpen
 	}, nil
 }
 
-func detectArchiveResourceType(name string, size int64, opener func() (fs.File, error), readHeader bool) string {
+func detectArchiveResourceType(name string, info fs.FileInfo) string {
+	var size int64
+	if info != nil {
+		size = info.Size()
+	}
 	extension := strings.ToLower(filepath.Ext(name))
 	if files.IsArchiveName(name) {
 		return "archive"
 	}
 
 	mimetype := mime.TypeByExtension(extension)
-	var buffer []byte
-	if readHeader && mimetype == "" && opener != nil {
-		f, err := opener()
-		if err == nil {
-			defer f.Close()
-			buffer = make([]byte, 512)
-			n, _ := f.Read(buffer)
-			buffer = buffer[:n]
-			mimetype = http.DetectContentType(buffer)
-		}
-	}
-
 	switch {
 	case strings.HasPrefix(mimetype, "video"):
 		return "video"
@@ -225,6 +209,9 @@ func newArchiveFileInfo(archivePath, inner string, info fs.FileInfo, isDir bool,
 }
 
 func buildArchiveResource(ctx context.Context, archivePath, inner string, d *data, includeContent bool) (*files.FileInfo, error) {
+	ctx, cancel := archiveContext(ctx, d)
+	defer cancel()
+	budget := &extractionBudget{ctx: ctx, limits: d.settings.Work.Effective(), d: d}
 	opened, err := openArchive(ctx, archivePath, d)
 	if err != nil {
 		return nil, err
@@ -241,6 +228,12 @@ func buildArchiveResource(ctx context.Context, archivePath, inner string, d *dat
 	hasChildren := target == "."
 
 	err = opened.extractor.Extract(ctx, opened.stream, func(_ context.Context, entry archives.FileInfo) error {
+		if err := budget.entry(entry.NameInArchive, entry.FileInfo); err != nil {
+			return err
+		}
+		if entry.FileInfo != nil && !entry.IsDir() && !entry.Mode().IsRegular() {
+			return nil
+		}
 		entryPath, cleanErr := archiveEntryPath(entry.NameInArchive)
 		if cleanErr != nil || entryPath == "." {
 			return nil
@@ -256,10 +249,7 @@ func buildArchiveResource(ctx context.Context, archivePath, inner string, d *dat
 		}
 
 		if entryPath == target {
-			typ := detectArchiveResourceType(entryPath, 0, entry.Open, false)
-			if info != nil {
-				typ = detectArchiveResourceType(entryPath, info.Size(), entry.Open, false)
-			}
+			typ := detectArchiveResourceType(entryPath, info)
 			exact = newArchiveFileInfo(archivePath, entryPath, info, entryIsDir, typ)
 
 			if !entryIsDir && includeContent && exact.Type == "textImmutable" && exact.Size <= archiveTextPreviewLimit && entry.Open != nil {
@@ -268,7 +258,7 @@ func buildArchiveResource(ctx context.Context, archivePath, inner string, d *dat
 					return openErr
 				}
 				defer f.Close()
-				data, readErr := io.ReadAll(io.LimitReader(f, archiveTextPreviewLimit+1))
+				data, readErr := io.ReadAll(io.LimitReader(extractionReader{b: budget, r: f}, archiveTextPreviewLimit+1))
 				if readErr != nil {
 					return readErr
 				}
@@ -308,10 +298,7 @@ func buildArchiveResource(ctx context.Context, archivePath, inner string, d *dat
 			return nil
 		}
 
-		typ := detectArchiveResourceType(entryPath, 0, entry.Open, false)
-		if info != nil {
-			typ = detectArchiveResourceType(entryPath, info.Size(), entry.Open, false)
-		}
+		typ := detectArchiveResourceType(entryPath, info)
 		children[childInner] = newArchiveFileInfo(archivePath, childInner, info, entryIsDir, typ)
 		return nil
 	})
@@ -361,7 +348,7 @@ func buildArchiveResource(ctx context.Context, archivePath, inner string, d *dat
 
 var archiveResourceHandler = withUser(func(w http.ResponseWriter, r *http.Request, d *data) (int, error) {
 	if !d.user.Perm.Download {
-		return http.StatusAccepted, nil
+		return http.StatusForbidden, nil
 	}
 
 	archivePath := gopath.Clean("/" + r.URL.Path)
@@ -377,7 +364,7 @@ var archiveResourceHandler = withUser(func(w http.ResponseWriter, r *http.Reques
 
 var archiveRawHandler = withUser(func(w http.ResponseWriter, r *http.Request, d *data) (int, error) {
 	if !d.user.Perm.Download {
-		return http.StatusAccepted, nil
+		return http.StatusForbidden, nil
 	}
 
 	archivePath := gopath.Clean("/" + r.URL.Path)
@@ -389,13 +376,23 @@ var archiveRawHandler = withUser(func(w http.ResponseWriter, r *http.Request, d 
 		return http.StatusBadRequest, fmt.Errorf("archive raw path must be a file: %w", fberrors.ErrInvalidRequestParams)
 	}
 
-	opened, err := openArchive(r.Context(), archivePath, d)
+	ctx, cancel := archiveContext(r.Context(), d)
+	defer cancel()
+	budget := &extractionBudget{ctx: ctx, limits: d.settings.Work.Effective(), d: d}
+	opened, err := openArchive(ctx, archivePath, d)
 	if err != nil {
 		return errToStatus(err), err
 	}
 	defer func() { _ = opened.close() }()
 
-	err = opened.extractor.Extract(r.Context(), opened.stream, func(_ context.Context, entry archives.FileInfo) error {
+	stream := &downloadStream{ResponseWriter: w}
+	err = opened.extractor.Extract(ctx, opened.stream, func(_ context.Context, entry archives.FileInfo) error {
+		if err := budget.entry(entry.NameInArchive, entry.FileInfo); err != nil {
+			return err
+		}
+		if entry.FileInfo != nil && !entry.IsDir() && !entry.Mode().IsRegular() {
+			return nil
+		}
 		entryPath, cleanErr := archiveEntryPath(entry.NameInArchive)
 		if cleanErr != nil || entryPath != inner {
 			return nil
@@ -426,14 +423,21 @@ var archiveRawHandler = withUser(func(w http.ResponseWriter, r *http.Request, d 
 			w.Header().Set("Content-Type", "application/octet-stream")
 		}
 		w.Header().Add("Content-Security-Policy", `script-src 'none';`)
-		w.Header().Set("Cache-Control", "private")
+		w.Header().Set("Cache-Control", "private, no-cache")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
 
 		if entry.FileInfo != nil && entry.Size() >= 0 {
 			w.Header().Set("Content-Length", fmt.Sprintf("%d", entry.Size()))
 		}
 
-		if _, copyErr := io.Copy(w, f); copyErr != nil {
-			return copyErr
+		if r.Method != http.MethodHead {
+			n, copyErr := io.Copy(stream, extractionReader{b: budget, r: f})
+			if copyErr != nil {
+				return copyErr
+			}
+			if entry.FileInfo != nil && entry.Size() != n {
+				return io.ErrUnexpectedEOF
+			}
 		}
 		return errArchiveEntryFound
 	})
@@ -441,14 +445,14 @@ var archiveRawHandler = withUser(func(w http.ResponseWriter, r *http.Request, d 
 		return 0, nil
 	}
 	if err != nil {
-		return errToStatus(err), err
+		return stream.fail(err)
 	}
 
 	return http.StatusNotFound, os.ErrNotExist
 })
 
 var archiveExtractHandler = withUser(func(w http.ResponseWriter, r *http.Request, d *data) (int, error) {
-	if !d.user.Perm.Create {
+	if !d.user.Perm.Create || !d.user.Perm.Download {
 		return http.StatusForbidden, nil
 	}
 	if r.URL.Query().Get("override") == "true" && !d.user.Perm.Modify {
@@ -483,32 +487,29 @@ var archiveExtractHandler = withUser(func(w http.ResponseWriter, r *http.Request
 		}
 	}
 
-	if d.features != nil && !strings.EqualFold(r.URL.Query().Get("sync"), "true") {
-		j, e := d.features.submit(d, "extract", extractionWork{archivePath, inner, destination, r.URL.Query().Get("override") == "true"}, nil)
-		if e != nil {
-			return errToStatus(e), e
-		}
-		w.WriteHeader(http.StatusAccepted)
-		return renderJSON(w, r, map[string]any{"jobId": j.ID, "status": "running", "destination": destination})
-	}
-	response := archiveExtractResponse{Destination: destination}
-	err = d.RunHook(func() error {
-		extracted, extractErr := extractArchiveTo(r.Context(), d, archivePath, inner, destination, r.URL.Query().Get("override") == "true")
-		response.Extracted = extracted
-		return extractErr
-	}, "upload", archivePath, destination, d.user)
-	if err != nil {
-		return errToStatus(err), err
+	if !d.Check(destination) {
+		return http.StatusForbidden, nil
 	}
 
-	return renderJSON(w, r, response)
+	if d.features == nil {
+		return http.StatusServiceUnavailable, nil
+	}
+	j, e := d.features.submit(d, "extract", extractionWork{archivePath, inner, destination, r.URL.Query().Get("override") == "true"}, []string{archivePath})
+	if e != nil {
+		return errToStatus(e), e
+	}
+	if strings.EqualFold(r.URL.Query().Get("sync"), "true") {
+		return awaitSubmittedJob(w, r, d, j)
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusAccepted)
+	return renderJSON(w, r, map[string]any{"jobId": j.ID, "status": "running", "destination": destination})
 })
 
 func extractArchiveTo(ctx context.Context, d *data, archivePath, inner, destination string, override bool) (int, error) {
-	limits := d.settings.Work.Effective()
-	ctx, cancel := context.WithTimeout(ctx, time.Duration(limits.ArchiveSeconds)*time.Second)
+	ctx, cancel := archiveContext(ctx, d)
 	defer cancel()
-	budget := &extractionBudget{ctx: ctx, limits: limits, d: d}
+	budget := &extractionBudget{ctx: ctx, limits: d.settings.Work.Effective(), d: d}
 	opened, err := openArchive(ctx, archivePath, d)
 	if err != nil {
 		return 0, err
@@ -519,7 +520,7 @@ func extractArchiveTo(ctx context.Context, d *data, archivePath, inner, destinat
 	found := inner == "."
 
 	err = opened.extractor.Extract(ctx, opened.stream, func(_ context.Context, entry archives.FileInfo) error {
-		if err := budget.entry(entry.NameInArchive); err != nil {
+		if err := budget.entry(entry.NameInArchive, entry.FileInfo); err != nil {
 			return err
 		}
 		entryPath, cleanErr := archiveEntryPath(entry.NameInArchive)
@@ -565,7 +566,7 @@ func extractArchiveTo(ctx context.Context, d *data, archivePath, inner, destinat
 			mode = entry.Mode()
 			entryIsDir = entryIsDir || entry.IsDir()
 		}
-		if mode&os.ModeSymlink != 0 || mode&os.ModeIrregular != 0 || mode&os.ModeNamedPipe != 0 || mode&os.ModeDevice != 0 {
+		if !mode.IsRegular() && !mode.IsDir() {
 			return nil
 		}
 
@@ -582,10 +583,12 @@ func extractArchiveTo(ctx context.Context, d *data, archivePath, inner, destinat
 			extracted++
 			return nil
 		}
-		if !override {
-			if _, err := d.user.Fs.Stat(target); err == nil {
-				return os.ErrExist
-			}
+		before, err := files.Version(d.user.Fs, target)
+		if err != nil {
+			return err
+		}
+		if before.Exists && !override {
+			return os.ErrExist
 		}
 		if err := d.user.Fs.MkdirAll(gopath.Dir(target), d.settings.DirMode); err != nil {
 			return err
@@ -599,7 +602,7 @@ func extractArchiveTo(ctx context.Context, d *data, archivePath, inner, destinat
 		}
 		defer f.Close()
 
-		if err := writeExtracted(ctx, d, target, extractionReader{budget, f, target}); err != nil {
+		if err := writeExtractedVersion(ctx, d, target, extractionReader{budget, f, target}, before); err != nil {
 			return err
 		}
 		extracted++

@@ -7,91 +7,33 @@ interface ClipboardArgs {
   data?: ClipboardItems;
 }
 
-interface ClipboardOpts {
-  permission?: boolean;
-}
-
-export function copy(data: ClipboardArgs, opts?: ClipboardOpts) {
-  return new Promise<void>((resolve, reject) => {
-    if (
-      // Clipboard API requires secure context
-      window.isSecureContext &&
-      typeof navigator.clipboard !== "undefined"
-    ) {
-      if (opts?.permission) {
-        getPermission("clipboard-write")
-          .then(() => writeToClipboard(data).then(resolve).catch(reject))
-          .catch(reject);
-      } else {
-        writeToClipboard(data).then(resolve).catch(reject);
-      }
-    } else if (
-      document.queryCommandSupported &&
-      document.queryCommandSupported("copy") &&
-      data.text // old method only supports text
-    ) {
-      const textarea = createTemporaryTextarea(data.text);
-      const body = document.activeElement || document.body;
-      try {
-        body.appendChild(textarea);
-        textarea.focus();
-        textarea.select();
-        document.execCommand("copy");
-        resolve();
-      } catch (e) {
-        reject(e);
-      } finally {
-        body.removeChild(textarea);
-      }
-    } else {
-      reject(
-        new Error("None of copying methods are supported by this browser!")
-      );
-    }
-  });
-}
-
-export function read() {
-  return new Promise<string>((resolve, reject) => {
-    if (
-      // Clipboard API requires secure context
-      window.isSecureContext &&
-      typeof navigator.clipboard !== "undefined"
-    ) {
-      navigator.clipboard.readText().then(resolve).catch(reject);
-    } else {
-      reject();
-    }
-  });
-}
-
-function getPermission(name: string) {
-  return new Promise<void>((resolve, reject) => {
-    typeof navigator.permissions !== "undefined" &&
-      navigator.permissions
-        // @ts-expect-error chrome specific api
-        .query({ name })
-        .then((permission) => {
-          if (permission.state === "granted" || permission.state === "prompt") {
-            resolve();
-          } else {
-            reject(new Error("Permission denied!"));
-          }
-        });
-  });
-}
-
-function writeToClipboard(data: ClipboardArgs) {
-  if (data.text) {
-    return navigator.clipboard.writeText(data.text);
+export async function copy(data: ClipboardArgs) {
+  if (window.isSecureContext && navigator.clipboard) {
+    if (data.text) return navigator.clipboard.writeText(data.text);
+    if (data.data) return navigator.clipboard.write(data.data);
+    throw new Error("No clipboard content supplied");
   }
-  if (data.data) {
-    return navigator.clipboard.write(data.data);
-  }
+  if (!data.text || !document.queryCommandSupported?.("copy"))
+    throw new Error("Clipboard unavailable in this browser");
 
-  return new Promise<void>((resolve, reject) => {
-    reject(new Error("No data was supplied!"));
-  });
+  const textarea = createTemporaryTextarea(data.text);
+  const previous = document.activeElement;
+  document.body.appendChild(textarea);
+  try {
+    textarea.focus();
+    textarea.select();
+    if (!document.execCommand("copy"))
+      throw new Error("Clipboard write failed");
+  } finally {
+    textarea.remove();
+    if (previous instanceof HTMLElement) previous.focus();
+  }
+}
+
+export async function read() {
+  if (window.isSecureContext && navigator.clipboard)
+    return navigator.clipboard.readText();
+  throw new Error("Clipboard unavailable in this browser");
 }
 
 const styles = {

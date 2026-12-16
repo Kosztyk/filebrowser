@@ -23,7 +23,9 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 type UploadInfo struct {
@@ -36,14 +38,27 @@ type UploadInfo struct {
 	Scan      ScanResult `json:"scan"`
 	Message   string     `json:"message,omitempty"`
 	SHA256    string     `json:"sha256,omitempty"`
+	PrefixSHA string     `json:"prefixSha256,omitempty"`
 	Modified  string     `json:"modified,omitempty"`
 	CreatedAt time.Time  `json:"createdAt"`
 	UpdatedAt time.Time  `json:"updatedAt"`
 	ExpiresAt time.Time  `json:"expiresAt"`
 	CanRetry  bool       `json:"canRetry"`
 }
+type UploadOptions struct {
+	RequestID, PublicSealHash string
+	RequestGeneration         int
+	KeepBoth                  bool
+	ExpectedVersion           *files.FileVersion
+}
 type uploadRecord struct {
-	FollowExternal bool
+	RequestID, PublicSealHash  string
+	RequestGeneration          int
+	ClientKey, ClientPath      string
+	APIID                      string
+	Boundary, BoundaryIdentity string
+	RequireScan                bool
+	FollowExternal             bool
 	UploadInfo
 	OwnerID                             uint
 	Scope, Stage, Token, ExpectedSHA256 string
@@ -52,11 +67,27 @@ type uploadRecord struct {
 	FileMode                            os.FileMode
 }
 type uploadEntry struct {
-	mu     sync.Mutex
-	record uploadRecord
-	cancel context.CancelFunc
+	// Admission and listing see only committed offsets. Neither operation should
+	// have to wait for the slowest streaming request on the server.
+	checkpoint atomic.Pointer[uploadRecord]
+	mu         sync.Mutex
+	record     uploadRecord
+	cancel     context.CancelFunc
 }
+
+func (e *uploadEntry) checkpointRecord() uploadRecord {
+	if r := e.checkpoint.Load(); r != nil {
+		return *r
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.record
+}
+
 type UploadManager struct {
+	patching             map[uint]int
+	requestGate          sync.RWMutex
+	product              *featureRuntime
 	mu, admit            sync.Mutex
 	entries              map[string]*uploadEntry
 	journal              *bolt.DB
@@ -71,6 +102,7 @@ type UploadManager struct {
 }
 
 var uploadBucket = []byte("uploads-v1")
+var ErrUploadBusy = errors.New("owner upload concurrency limit reached")
 var ErrUploadExpired = errors.New("upload has expired")
 var ErrUploadState = errors.New("upload is not accepting this operation")
 var ErrUploadLength = errors.New("upload exceeds its declared length")
@@ -89,13 +121,53 @@ func validUploadID(id string) bool {
 	return e == nil && id == strings.ToLower(id)
 }
 func sessionHasStaging(status string) bool {
-	return status != "ready" && status != "cancelled" && status != "expired"
+	return status != "ready" && status != "cancelled" && status != "expired" && status != "rejected"
 }
 func safeStagingRecord(r uploadRecord) bool {
 	return !files.IsPrivatePath(r.Path) && r.Path == filepath.Clean(r.Path) && strings.HasPrefix(r.Path, "/") && r.Stage == filepath.Join(filepath.Dir(r.Path), files.StagingDirectory, r.Token+".part") && !strings.ContainsAny(r.Token, "/\\.")
 }
 func recoveryFs(r uploadRecord) afero.Fs {
-	return files.InternalFs(files.NewFs(afero.NewOsFs(), r.Scope, r.FollowExternal))
+	return files.InternalFs(files.NewFs(afero.NewOsFs(), r.Scope, r.FollowExternal && r.APIID == "" && r.RequestID == ""))
+}
+
+// Retired credentials can be purged while private stages still need cleanup.
+// Preserve the original boundary even when the credential ceases to exist.
+func loadUploadBoundary(tx *bolt.Tx, r *uploadRecord) {
+	if r.RequestID != "" {
+		if v, err := loadRequest(tx, r.RequestID); err == nil && v.Owner == r.OwnerID && v.Scope == r.Scope {
+			r.Boundary, r.BoundaryIdentity = v.Destination, v.Identity
+		}
+	} else if r.APIID != "" {
+		if c, err := loadCredential(tx, r.APIID); err == nil && c.Owner == r.OwnerID && c.Root == r.Scope {
+			r.Boundary, r.BoundaryIdentity = c.Path, c.Identity
+		}
+	}
+}
+
+func (m *UploadManager) recordFs(r uploadRecord) afero.Fs {
+	if m.product != nil {
+		if d, e := m.dataFor(r); e == nil {
+			return files.InternalFs(d.user.Fs)
+		}
+	}
+	fs := recoveryFs(r)
+	if r.RequestID == "" && r.APIID == "" {
+		return fs
+	}
+	// Recovery starts before feature policies are attached. A revoked token or
+	// request still constrains cleanup to its original directory.
+	if r.Boundary != "" && insidePath(r.Boundary, r.Path) {
+		if info, err := fs.Stat(r.Boundary); err == nil && info.IsDir() && (r.BoundaryIdentity == "" || r.BoundaryIdentity == files.StableIdentity(info)) {
+			if m.product != nil {
+				if owner, err := m.product.ownerData(r.OwnerID, r.Scope); err == nil {
+					fs = files.InternalFs(owner.user.Fs)
+				}
+			}
+			return files.WithBoundary(fs, r.Boundary)
+		}
+	}
+	// An unidentifiable destination must never be truncated or unlinked.
+	return afero.NewReadOnlyFs(fs)
 }
 func (m *UploadManager) staged(r uploadRecord, fs afero.Fs) *files.StagedFile {
 	return &files.StagedFile{Fs: files.InternalFs(fs), Path: r.Stage, Destination: r.Path, Token: r.Token, Before: r.Before, FileMode: r.FileMode}
@@ -127,7 +199,10 @@ func NewUploadManager(path string, store *storage.Storage, server *settings.Serv
 			}
 		}
 		_, e = tx.CreateBucketIfNotExists(uploadBucket)
-		return e
+		if e != nil {
+			return e
+		}
+		return productInit(tx)
 	})
 	if e == nil {
 		e = db.View(func(tx *bolt.Tx) error {
@@ -139,7 +214,12 @@ func NewUploadManager(path string, store *storage.Storage, server *settings.Serv
 				if !validUploadID(r.ID) || r.ID != string(k) || r.Token != m.instance+"-"+r.ID || !filepath.IsAbs(r.Scope) || !safeStagingRecord(r) || r.Offset < 0 || r.Length < 0 || r.Offset > r.Length {
 					return fmt.Errorf("invalid upload journal record")
 				}
-				m.entries[r.ID] = &uploadEntry{record: r}
+				if r.Boundary == "" {
+					loadUploadBoundary(tx, &r)
+				}
+				entry := &uploadEntry{record: r}
+				entry.checkpoint.Store(&r)
+				m.entries[r.ID] = entry
 				return nil
 			})
 		})
@@ -192,24 +272,56 @@ func (m *UploadManager) entry(id string) (*uploadEntry, error) {
 	return e, nil
 }
 func (m *UploadManager) save(entry *uploadEntry, r uploadRecord) error {
+	hash := sha256.New()
+	if hash.(encoding.BinaryUnmarshaler).UnmarshalBinary(r.HashState) == nil {
+		r.PrefixSHA = hex.EncodeToString(hash.Sum(nil))
+	}
 	v, e := json.Marshal(r)
 	if e != nil {
 		return e
 	}
-	if e = m.journal.Update(func(tx *bolt.Tx) error { return tx.Bucket(uploadBucket).Put([]byte(r.ID), v) }); e != nil {
+	if e = m.journal.Update(func(tx *bolt.Tx) error {
+		if r.RequestID != "" && entry.record.ID != "" && (entry.record.Offset != r.Offset || (entry.record.Status != r.Status && (r.Status == "uploading" || r.Status == "paused"))) {
+			if _, err := validRequestSession(tx, r); err != nil {
+				return err
+			}
+		}
+		if e := updateRequestAccounting(tx, r); e != nil {
+			return e
+		}
+		return tx.Bucket(uploadBucket).Put([]byte(r.ID), v)
+	}); e != nil {
 		return e
 	}
 	entry.record = r
+	entry.checkpoint.Store(&r)
+	if m.product != nil {
+		m.product.uploadAccounting(r)
+	}
 	return nil
 }
 func (m *UploadManager) remove(entry *uploadEntry) error {
-	if e := m.journal.Update(func(tx *bolt.Tx) error { return tx.Bucket(uploadBucket).Delete([]byte(entry.record.ID)) }); e != nil {
+	r := entry.record
+	r.Status = "expired"
+	if e := m.journal.Update(func(tx *bolt.Tx) error {
+		if e := updateRequestAccounting(tx, r); e != nil {
+			return e
+		}
+		return tx.Bucket(uploadBucket).Delete([]byte(r.ID))
+	}); e != nil {
 		return e
 	}
 	m.mu.Lock()
 	delete(m.entries, entry.record.ID)
 	m.mu.Unlock()
-	entry.record.Status = "expired"
+	entry.record = r
+	entry.checkpoint.Store(&r)
+	if m.product != nil {
+		m.product.uploadAccounting(entry.record)
+		if d, e := m.dataFor(entry.record); e == nil {
+			m.product.recordUploadScan(d, entry.record)
+		}
+	}
 	return nil
 }
 func (m *UploadManager) notify() {
@@ -243,17 +355,38 @@ func (m *UploadManager) dataFor(r uploadRecord) (*data, error) {
 	if base == nil || filepath.Clean(afero.FullBaseFsPath(base, "/")) != r.Scope {
 		return nil, fmt.Errorf("upload owner's scope changed")
 	}
-	return &data{Runner: &runner.Runner{Enabled: m.server.EnableExec, Settings: set}, settings: set, server: m.server, store: m.store, user: u}, nil
+	d := &data{Runner: &runner.Runner{Enabled: m.server.EnableExec, Settings: set}, settings: set, server: m.server, store: m.store, user: u, features: m.product}
+	if r.APIID != "" {
+		if e = bindStoredCredential(d, m.journal, r.APIID); e != nil {
+			return nil, e
+		}
+	}
+	if m.product != nil {
+		m.product.attach(d)
+	}
+	if e = m.requestStillValid(r, d); e != nil {
+		return nil, e
+	}
+	return d, nil
 }
 func (m *UploadManager) access(e *uploadEntry, d *data, write bool) error {
-	if e.record.OwnerID != d.user.ID && (write || !d.user.Perm.Admin) {
+	return uploadAccess(e.record, d, write)
+}
+func uploadAccess(r uploadRecord, d *data, write bool) error {
+	if r.Status == "expired" || (d.apiCredential != nil && (d.apiCredential.ID == "" || r.APIID != d.apiCredential.ID)) {
 		return os.ErrNotExist
+	}
+	if r.OwnerID != d.user.ID && (write || !d.user.Perm.Admin) {
+		return os.ErrNotExist
+	}
+	if !sameScope(d, r.Scope) || !d.CheckRules(r.Path) {
+		return os.ErrPermission
 	}
 	if !write {
 		return nil
 	}
 	base := files.BasePath(d.user.Fs)
-	if !d.user.Perm.Create || !d.Check(e.record.Path) || base == nil || filepath.Clean(afero.FullBaseFsPath(base, "/")) != e.record.Scope || (e.record.Before.Exists && !d.user.Perm.Modify) {
+	if !d.user.Perm.Create || !d.Check(r.Path) || base == nil || filepath.Clean(afero.FullBaseFsPath(base, "/")) != r.Scope || (r.Before.Exists && !d.user.Perm.Modify) {
 		return os.ErrPermission
 	}
 	return nil
@@ -292,9 +425,9 @@ func (m *UploadManager) recoverCommit(e *uploadEntry, fs afero.Fs) (bool, error)
 	files.ReleaseWrite(fs, r.Path, r.Token)
 	return true, nil
 }
-func (m *UploadManager) recoverEntry(e *uploadEntry) error {
+func (m *UploadManager) recoverEntry(e *uploadEntry) (err error) {
 	r := e.record
-	fs := recoveryFs(r)
+	fs := m.recordFs(r)
 	if r.Status == "cancelled" {
 		err := fs.Remove(r.Stage)
 		if os.IsNotExist(err) {
@@ -308,15 +441,28 @@ func (m *UploadManager) recoverEntry(e *uploadEntry) error {
 	if err := files.ReserveWrite(fs, r.Path, r.Token); err != nil {
 		return err
 	}
+	defer func() {
+		if err != nil {
+			files.ReleaseWrite(fs, r.Path, r.Token)
+		}
+	}()
 	if r.Status == "committing" {
 		if ok, err := m.recoverCommit(e, fs); ok || err != nil {
 			return err
 		}
 		r = e.record
 	}
+	if version, err := files.Version(fs, r.Stage); err != nil || !version.Exists {
+		if err != nil {
+			return err
+		}
+		return os.ErrNotExist
+	}
+	if err := files.ReconcileUpload(fs, r.Stage, r.Offset); err != nil {
+		return err
+	}
 	f, err := fs.OpenFile(r.Stage, os.O_RDWR, 0600)
 	if err != nil {
-		files.ReleaseWrite(fs, r.Path, r.Token)
 		return err
 	}
 	defer f.Close()
@@ -344,17 +490,25 @@ func (m *UploadManager) recoverEntry(e *uploadEntry) error {
 		r.Scan = ScanResult{Status: "pending", Message: "Processing resumes after restart"}
 		return m.save(e, r)
 	}
+	// 3.3.1 recorded the SHA-256 state but no prefix digest. Backfill it
+	// before clients can reselect a file, without rereading the staged bytes.
+	if r.PrefixSHA == "" {
+		return m.save(e, r)
+	}
 	return nil
 }
-func (m *UploadManager) capacity(fs afero.Fs, dest string, required int64, reserve uint64) error {
+func (m *UploadManager) capacity(fs afero.Fs, parent string, required int64, reserve uint64) error {
 	if required < 0 {
 		return ErrUploadStorage
+	}
+	if files.IsVirtual(fs) {
+		return files.BackendCapacity(fs, required, reserve)
 	}
 	base := files.BasePath(fs)
 	if base == nil {
 		return nil
 	}
-	usage, e := disk.Usage(afero.FullBaseFsPath(base, filepath.Dir(dest)))
+	usage, e := disk.Usage(afero.FullBaseFsPath(base, parent))
 	if e != nil {
 		return e
 	}
@@ -363,7 +517,22 @@ func (m *UploadManager) capacity(fs afero.Fs, dest string, required int64, reser
 	}
 	return nil
 }
-func (m *UploadManager) Create(d *data, path string, length int64, overwrite bool, modified, expectedSHA string) (UploadInfo, error) {
+func (m *UploadManager) Create(d *data, path string, length int64, overwrite bool, modified, expectedSHA string, options ...UploadOptions) (UploadInfo, error) {
+	var option UploadOptions
+	if len(options) > 0 {
+		option = options[0]
+	}
+	apiID, boundary, identity := "", "", ""
+	if d.apiCredential != nil {
+		apiID = d.apiCredential.ID
+		boundary, identity = d.apiCredential.Path, d.apiCredential.Identity
+		if d.apiCredential.MaxUploadBytes > 0 && length > d.apiCredential.MaxUploadBytes {
+			return UploadInfo{}, files.ErrCapacity
+		}
+	}
+	if !utf8.ValidString(path) || strings.ContainsRune(path, 0) || !utf8.ValidString(modified) {
+		return UploadInfo{}, os.ErrInvalid
+	}
 	if length < 0 || length > math.MaxInt64-1 {
 		return UploadInfo{}, ErrUploadLength
 	}
@@ -371,27 +540,90 @@ func (m *UploadManager) Create(d *data, path string, length int64, overwrite boo
 	if expectedSHA != "" {
 		b, e := hex.DecodeString(expectedSHA)
 		if e != nil || len(b) != 32 {
-			return UploadInfo{}, fmt.Errorf("invalid expected SHA-256")
+			return UploadInfo{}, fmt.Errorf("invalid expected SHA-256: %w", os.ErrInvalid)
+		}
+		if length == 0 && expectedSHA != hex.EncodeToString(sha256.New().Sum(nil)) {
+			return UploadInfo{}, fmt.Errorf("upload SHA-256 mismatch: %w", os.ErrInvalid)
 		}
 	}
 	path = filepath.Clean("/" + path)
 	if path == "/" || !d.user.Perm.Create || !d.Check(path) {
 		return UploadInfo{}, os.ErrPermission
 	}
+	m.admit.Lock()
+	defer m.admit.Unlock()
+	requestedPath := path
+	if d.idempotency != "" {
+		for _, entry := range m.snapshot() {
+			old := entry.checkpointRecord()
+			if old.OwnerID != d.user.ID || old.APIID != apiID || old.Scope != scopeOf(d) || old.ClientKey != d.idempotency || old.RequestID != option.RequestID || old.Status == "cancelled" || old.Status == "expired" {
+				continue
+			}
+			if old.ClientPath != path || old.Length != length || old.ExpectedSHA256 != expectedSHA || old.Modified != modified {
+				return UploadInfo{}, files.ErrWriteConflict
+			}
+			if time.Now().After(old.ExpiresAt) {
+				return UploadInfo{}, ErrUploadExpired
+			}
+			if err := uploadAccess(old, d, true); err != nil {
+				return UploadInfo{}, err
+			}
+			return old.UploadInfo, nil
+		}
+	}
+	if option.RequestID != "" {
+		m.requestGate.RLock()
+		defer m.requestGate.RUnlock()
+		if err := m.journal.View(func(tx *bolt.Tx) error {
+			v, err := loadRequest(tx, option.RequestID)
+			if err != nil {
+				return err
+			}
+			boundary, identity = v.Destination, v.Identity
+			return v.checkAdmission(d.user.ID, scopeOf(d), path, option.RequestGeneration, length)
+		}); err != nil {
+			return UploadInfo{}, err
+		}
+	}
 	before, e := files.Version(d.user.Fs, path)
 	if e != nil {
 		return UploadInfo{}, e
 	}
-	if before.Exists && (!overwrite || !d.user.Perm.Modify) {
+	if before.Exists && !option.KeepBoth && (!overwrite || !d.user.Perm.Modify) {
 		return UploadInfo{}, files.ErrWriteConflict
 	}
 	base := files.BasePath(d.user.Fs)
 	if base == nil {
 		return UploadInfo{}, fmt.Errorf("durable upload requires filesystem scope")
 	}
-	m.admit.Lock()
-	defer m.admit.Unlock()
-	settings.NormalizeTransfers(&d.settings.Tus, &d.settings.ClamAV)
+	if option.KeepBoth {
+		if before.Exists || files.WriteReserved(d.user.Fs, path) {
+			path, e = keepBothPath(d.user.Fs, path)
+			if e != nil {
+				return UploadInfo{}, e
+			}
+		}
+		if !d.Check(path) {
+			return UploadInfo{}, os.ErrPermission
+		}
+		before, e = files.Version(d.user.Fs, path)
+		if e != nil {
+			return UploadInfo{}, e
+		}
+		if before.Exists {
+			return UploadInfo{}, files.ErrWriteConflict
+		}
+	}
+	if option.ExpectedVersion != nil && !option.KeepBoth && before != *option.ExpectedVersion {
+		return UploadInfo{}, files.ErrWriteConflict
+	}
+	if m.product != nil {
+		if err := m.product.admitQuota(d, path, length); err != nil {
+			return UploadInfo{}, err
+		}
+	}
+	tus, clam := d.settings.Tus, d.settings.ClamAV
+	settings.NormalizeTransfers(&tus, &clam)
 	count := 0
 	var pending, volumeRemaining int64
 	parent := filepath.Dir(path)
@@ -402,30 +634,32 @@ func (m *UploadManager) Create(d *data, path string, length int64, overwrite boo
 	}
 	entries := m.snapshot()
 	if len(entries) >= 10000 {
-		return UploadInfo{}, fmt.Errorf("clear completed upload history before creating more sessions")
+		return UploadInfo{}, fmt.Errorf("clear completed upload history before creating more sessions: %w", ErrUploadStorage)
 	}
 	for _, entry := range entries {
-		entry.mu.Lock()
-		r := entry.record
+		r := entry.checkpointRecord()
 		if sessionHasStaging(r.Status) {
 			count++
 			if r.Length > math.MaxInt64-pending {
-				entry.mu.Unlock()
 				return UploadInfo{}, ErrUploadStorage
 			}
 			pending += r.Length
-			if i, err := recoveryFs(r).Stat(filepath.Dir(r.Stage)); err == nil && target != nil && files.DeviceID(i) == files.DeviceID(target) {
+			if i, err := recoveryFs(r).Stat(filepath.Dir(r.Stage)); err != nil || target == nil || files.DeviceID(i) == files.DeviceID(target) {
 				if r.Length-r.Offset > math.MaxInt64-volumeRemaining {
-					entry.mu.Unlock()
 					return UploadInfo{}, ErrUploadStorage
 				}
 				volumeRemaining += r.Length - r.Offset
 			}
 		}
-		entry.mu.Unlock()
 	}
-	if count >= d.settings.Tus.MaxActiveUploads || (d.settings.Tus.MaxPendingBytes > 0 && (length > d.settings.Tus.MaxPendingBytes || pending > d.settings.Tus.MaxPendingBytes-length)) || volumeRemaining > math.MaxInt64-length {
+	if count >= tus.MaxActiveUploads || (tus.MaxPendingBytes > 0 && (length > tus.MaxPendingBytes || pending > tus.MaxPendingBytes-length)) || volumeRemaining > math.MaxInt64-length {
 		return UploadInfo{}, ErrUploadStorage
+	}
+	if err != nil {
+		return UploadInfo{}, err
+	}
+	if e = m.capacity(d.user.Fs, parent, length+volumeRemaining, tus.ReserveBytes); e != nil {
+		return UploadInfo{}, e
 	}
 	id, e := randomUploadID()
 	if e != nil {
@@ -437,12 +671,13 @@ func (m *UploadManager) Create(d *data, path string, length int64, overwrite boo
 		return UploadInfo{}, e
 	}
 	abort := func(err error) (UploadInfo, error) { _ = f.Close(); _ = s.Abort(); return UploadInfo{}, err }
+	if e = files.PrepareUpload(d.user.Fs, s.Path, length); e != nil {
+		return abort(e)
+	}
 	if s.Before != before {
 		return abort(files.ErrWriteConflict)
 	}
-	if e = m.capacity(d.user.Fs, path, length+volumeRemaining, d.settings.Tus.ReserveBytes); e != nil {
-		return abort(e)
-	}
+
 	if e = f.Sync(); e != nil {
 		return abort(e)
 	}
@@ -450,15 +685,18 @@ func (m *UploadManager) Create(d *data, path string, length int64, overwrite boo
 		return abort(e)
 	}
 	now := time.Now()
-	r := uploadRecord{UploadInfo: UploadInfo{ID: id, Path: path, Name: filepath.Base(path), Length: length, Status: "uploading", Scan: ScanResult{Status: "pending"}, Modified: modified, CreatedAt: now, UpdatedAt: now, ExpiresAt: now.Add(time.Duration(d.settings.Tus.RetentionHours) * time.Hour)}, FollowExternal: d.server.FollowExternalSymlinks, OwnerID: d.user.ID, Scope: filepath.Clean(afero.FullBaseFsPath(base, "/")), Stage: s.Path, Token: token, Before: before, FileMode: d.settings.FileMode, ExpectedSHA256: expectedSHA}
+	r := uploadRecord{UploadInfo: UploadInfo{ID: id, Path: path, Name: filepath.Base(path), Length: length, Status: "uploading", Scan: ScanResult{Status: "pending"}, Modified: modified, CreatedAt: now, UpdatedAt: now, ExpiresAt: now.Add(time.Duration(tus.RetentionHours) * time.Hour)}, FollowExternal: d.server.FollowExternalSymlinks, OwnerID: d.user.ID, Scope: filepath.Clean(afero.FullBaseFsPath(base, "/")), Stage: s.Path, Token: token, Before: before, FileMode: d.settings.FileMode, ExpectedSHA256: expectedSHA}
+	r.APIID, r.Boundary, r.BoundaryIdentity = apiID, boundary, identity
+	r.ClientKey = d.idempotency
+	r.ClientPath = requestedPath
+	r.RequestID = option.RequestID
+	r.RequestGeneration = option.RequestGeneration
+	r.PublicSealHash = option.PublicSealHash
 	hash := sha256.New()
 	r.HashState, _ = hash.(encoding.BinaryMarshaler).MarshalBinary()
 	if length == 0 {
 		r.Status = "received"
 		r.SHA256 = hex.EncodeToString(hash.Sum(nil))
-		if expectedSHA != "" && expectedSHA != r.SHA256 {
-			return abort(fmt.Errorf("upload SHA-256 mismatch"))
-		}
 	}
 	entry := &uploadEntry{}
 	if e = m.save(entry, r); e != nil {
@@ -468,7 +706,7 @@ func (m *UploadManager) Create(d *data, path string, length int64, overwrite boo
 	m.entries[id] = entry
 	m.mu.Unlock()
 	m.notify()
-	return r.UploadInfo, nil
+	return entry.checkpointRecord().UploadInfo, nil
 }
 func (m *UploadManager) Info(id string, d *data) (UploadInfo, error) {
 	e, err := m.entry(id)
@@ -481,20 +719,41 @@ func (m *UploadManager) Info(id string, d *data) (UploadInfo, error) {
 		return UploadInfo{}, err
 	}
 	if e.record.Status == "committing" {
-		_, _ = m.recoverCommit(e, recoveryFs(e.record))
+		_, _ = m.recoverCommit(e, m.recordFs(e.record))
 	}
 	return e.record.UploadInfo, nil
 }
 func (m *UploadManager) List(d *data) []UploadInfo {
 	out := []UploadInfo{}
 	for _, e := range m.snapshot() {
-		e.mu.Lock()
-		if e.record.OwnerID == d.user.ID {
-			out = append(out, e.record.UploadInfo)
+		r := e.checkpointRecord()
+		if r.OwnerID == d.user.ID && uploadAccess(r, d, false) == nil {
+			out = append(out, r.UploadInfo)
 		}
-		e.mu.Unlock()
 	}
 	return out
+}
+
+// Limit live streams per owner across browser tabs, API credentials and inbox
+// links. Paused and disconnected sessions occupy no stream slots.
+func (m *UploadManager) startPatch(owner uint, limit int) (func(), error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.patching == nil {
+		m.patching = make(map[uint]int)
+	}
+	if m.patching[owner] >= limit {
+		return nil, ErrUploadBusy
+	}
+	m.patching[owner]++
+	return func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		m.patching[owner]--
+		if m.patching[owner] == 0 {
+			delete(m.patching, owner)
+		}
+	}, nil
 }
 func (m *UploadManager) Patch(id string, d *data, offset int64, body io.Reader, bodyLength int64) (UploadInfo, error) {
 	e, err := m.entry(id)
@@ -520,11 +779,21 @@ func (m *UploadManager) Patch(id string, d *data, offset int64, body io.Reader, 
 	if remaining < 0 || bodyLength > remaining {
 		return r.UploadInfo, ErrUploadLength
 	}
+	tus, clam := d.settings.Tus, d.settings.ClamAV
+	settings.NormalizeTransfers(&tus, &clam)
+	release, err := m.startPatch(r.OwnerID, tus.ConcurrentUploads)
+	if err != nil {
+		return r.UploadInfo, err
+	}
+	defer release()
 	needed := remaining
 	if bodyLength >= 0 {
 		needed = bodyLength
 	}
-	if err = m.capacity(d.user.Fs, r.Path, needed, d.settings.Tus.ReserveBytes); err != nil {
+	if err = m.capacity(d.user.Fs, filepath.Dir(r.Path), needed, tus.ReserveBytes); err != nil {
+		return r.UploadInfo, err
+	}
+	if err = files.ReconcileUpload(d.user.Fs, r.Stage, r.Offset); err != nil {
 		return r.UploadInfo, err
 	}
 	f, err := files.InternalFs(d.user.Fs).OpenFile(r.Stage, os.O_RDWR, 0600)
@@ -570,7 +839,7 @@ func (m *UploadManager) Patch(id string, d *data, offset int64, body io.Reader, 
 	}
 	r.Offset += n
 	r.UpdatedAt = time.Now()
-	r.ExpiresAt = r.UpdatedAt.Add(time.Duration(d.settings.Tus.RetentionHours) * time.Hour)
+	r.ExpiresAt = r.UpdatedAt.Add(time.Duration(tus.RetentionHours) * time.Hour)
 	r.HashState, err = hash.(encoding.BinaryMarshaler).MarshalBinary()
 	if err != nil {
 		return e.record.UploadInfo, err
@@ -589,11 +858,14 @@ func (m *UploadManager) Patch(id string, d *data, offset int64, body io.Reader, 
 	if err = m.save(e, r); err != nil {
 		return e.record.UploadInfo, err
 	}
+	if err = files.AcknowledgeUpload(d.user.Fs, r.Stage, r.Offset); err != nil {
+		log.Printf("object upload acknowledgement cleanup: %v", err)
+	}
 	m.notify()
 	if r.Status == "failed" {
-		return r.UploadInfo, fmt.Errorf("upload SHA-256 mismatch")
+		return e.record.UploadInfo, fmt.Errorf("upload SHA-256 mismatch: %w", os.ErrInvalid)
 	}
-	return r.UploadInfo, nil
+	return e.record.UploadInfo, nil
 }
 func (m *UploadManager) Pause(id string, d *data, resume bool) (UploadInfo, error) {
 	e, err := m.entry(id)
@@ -617,7 +889,9 @@ func (m *UploadManager) Pause(id string, d *data, resume bool) (UploadInfo, erro
 		r.Status = "uploading"
 	}
 	r.UpdatedAt = time.Now()
-	r.ExpiresAt = r.UpdatedAt.Add(time.Duration(d.settings.Tus.RetentionHours) * time.Hour)
+	tus, clam := d.settings.Tus, d.settings.ClamAV
+	settings.NormalizeTransfers(&tus, &clam)
+	r.ExpiresAt = r.UpdatedAt.Add(time.Duration(tus.RetentionHours) * time.Hour)
 	return r.UploadInfo, m.save(e, r)
 }
 func (m *UploadManager) Retry(id string, d *data) (UploadInfo, error) {
@@ -657,7 +931,7 @@ func (m *UploadManager) Cancel(id string, d *data) error {
 		return err
 	}
 	if e.record.Status == "committing" {
-		_, err = m.recoverCommit(e, recoveryFs(e.record))
+		_, err = m.recoverCommit(e, m.recordFs(e.record))
 		if err != nil && !os.IsNotExist(err) {
 			return err
 		}
@@ -678,8 +952,11 @@ func (m *UploadManager) Cancel(id string, d *data) error {
 	if err = m.save(e, r); err != nil {
 		return err
 	}
-	fs := recoveryFs(r)
+	fs := m.recordFs(r)
 	defer files.ReleaseWrite(fs, r.Path, r.Token)
+	if m.product != nil {
+		m.product.recordUploadScan(d, r)
+	}
 	err = fs.Remove(r.Stage)
 	if os.IsNotExist(err) {
 		err = nil
@@ -700,9 +977,33 @@ func (m *UploadManager) Dismiss(id string, d *data) error {
 		return ErrUploadState
 	}
 	if e.record.Status == "cancelled" {
-		if err = recoveryFs(e.record).Remove(e.record.Stage); err != nil && !os.IsNotExist(err) {
+		if err = m.recordFs(e.record).Remove(e.record.Stage); err != nil && !os.IsNotExist(err) {
 			return err
 		}
 	}
 	return m.remove(e)
+}
+
+// PrepareObjectBackup is used by the offline native export command. It seals
+// acknowledged prefixes only; destinations and upload completion states stay put.
+func (m *UploadManager) PrepareObjectBackup() error {
+	for _, entry := range m.snapshot() {
+		entry.mu.Lock()
+		r := entry.record
+		if sessionHasStaging(r.Status) && safeStagingRecord(r) {
+			fs := m.recordFs(r)
+			if files.IsVirtual(fs) {
+				if e := files.ReconcileUpload(fs, r.Stage, r.Offset); e != nil {
+					entry.mu.Unlock()
+					return e
+				}
+				if e := files.CompleteUpload(fs, r.Stage, r.Offset); e != nil {
+					entry.mu.Unlock()
+					return e
+				}
+			}
+		}
+		entry.mu.Unlock()
+	}
+	return nil
 }

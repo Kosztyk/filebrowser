@@ -1,9 +1,11 @@
 package fbhttp
 
 import (
+	"crypto/hmac"
 	"errors"
 	"fmt"
 	"github.com/filebrowser/filebrowser/v2/files"
+	bolt "go.etcd.io/bbolt"
 	"io"
 	"net/http"
 	"net/url"
@@ -83,6 +85,24 @@ var wopiFileContentsHandler = func(w http.ResponseWriter, r *http.Request, d *da
 	return wopiPutFile(w, r, d, ctx)
 }
 
+func wopiSessionActive(d *data, claims wopiTokenClaims) bool {
+	if !hmac.Equal([]byte(claims.Account), []byte(wopiAccount(d))) {
+		return false
+	}
+	if claims.Session == "" {
+		return true // Proxy and no-auth configurations do not issue sessions.
+	}
+	if d.features == nil {
+		return false
+	}
+	var s storedSession
+	err := d.features.m.journal.View(func(tx *bolt.Tx) error {
+		return getJSON(tx, "sessions-v1", claims.Session, &s)
+	})
+	return err == nil && !s.Revoked && s.Owner == d.user.ID &&
+		time.Now().Before(s.Expires) && s.Credential == credentialHash(d.user.Password)
+}
+
 func loadWOPIFile(r *http.Request, d *data) (*wopiFileContext, int, error) {
 	cfg := d.collaboraConfig()
 	if !cfg.Enabled {
@@ -117,6 +137,12 @@ func loadWOPIFile(r *http.Request, d *data) (*wopiFileContext, int, error) {
 		return nil, errToStatus(err), err
 	}
 	d.user = user
+	if !wopiSessionActive(d, claims) {
+		return nil, http.StatusUnauthorized, errors.New("office session expired or permissions changed, reopen this document")
+	}
+	if d.features != nil {
+		d.features.attach(d)
+	}
 
 	claims.Path = gopath.Clean("/" + strings.TrimPrefix(claims.Path, "/"))
 	if claims.Path == "/" || !d.Check(claims.Path) || !d.user.Perm.Download {
@@ -187,8 +213,7 @@ func wopiPutFile(w http.ResponseWriter, r *http.Request, d *data, ctx *wopiFileC
 	if d.features == nil {
 		return http.StatusServiceUnavailable, nil
 	}
-	d.features.office.Lock()
-	defer d.features.office.Unlock()
+	defer d.features.lockOfficePath(d, ctx.Claims.Path)()
 	requestedLock := r.Header.Get("X-WOPI-Lock")
 	current, locked := files.GetLease(d.user.Fs, ctx.Claims.Path)
 	if locked {
@@ -208,22 +233,17 @@ func wopiPutFile(w http.ResponseWriter, r *http.Request, d *data, ctx *wopiFileC
 	}
 
 	err := runPublicationHook(d, "save", ctx.Claims.Path, func() error {
-		return d.features.saveOffice(r, d, ctx.Claims.Path)
+		return d.features.saveOffice(r, d, ctx.Claims)
 	})
 	if err != nil {
 		return errToStatus(err), err
 	}
 
 	info, err := d.user.Fs.Stat(ctx.Claims.Path)
-	if err == nil {
-		w.Header().Set("X-WOPI-ItemVersion", wopiVersion(info))
-		if locked && d.features != nil {
-			current.Before, _ = files.Version(d.user.Fs, ctx.Claims.Path)
-			if err = d.features.persistOfficeLock(d, ctx.Claims.Path, current); err != nil {
-				return http.StatusInternalServerError, err
-			}
-		}
+	if err != nil {
+		return errToStatus(err), err
 	}
+	w.Header().Set("X-WOPI-ItemVersion", wopiVersion(info))
 	return 0, nil
 }
 
@@ -248,5 +268,5 @@ func wopiLockMismatch(w http.ResponseWriter, currentLock, reason string) (int, e
 }
 
 func wopiVersion(info fileInfoStat) string {
-	return fmt.Sprintf("%x%x", info.ModTime().UnixNano(), info.Size())
+	return fmt.Sprintf("%x-%x", info.ModTime().UnixNano(), info.Size())
 }

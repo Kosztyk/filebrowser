@@ -22,6 +22,8 @@ type ScopedFs struct {
 	private        bool
 	lease          string
 	followExternal bool
+	policy         *Policy
+	boundary       string
 }
 
 var (
@@ -37,6 +39,11 @@ const maxSymlinkHops = 255
 func NewScopedFs(source afero.Fs, path string) *ScopedFs {
 	if s, ok := source.(*ScopedFs); ok {
 		source = s.base
+	}
+	if source.Name() == "OsFs" {
+		if backend := backendAt(filepath.Clean(path)); backend != nil {
+			source = backend
+		}
 	}
 	return &ScopedFs{base: afero.NewBasePathFs(source, path).(*afero.BasePathFs)}
 }
@@ -98,7 +105,16 @@ func (s *ScopedFs) guard(name string) error {
 // there, so a write cannot dereference the link to create a file outside the
 // scope.
 func (s *ScopedFs) within(p string) (bool, error) {
-	root, err := filepath.EvalSymlinks(afero.FullBaseFsPath(s.base, "/"))
+	rootName := "/"
+	if s.boundary != "" {
+		rootName = s.boundary
+	}
+	if IsVirtual(s) {
+		root := afero.FullBaseFsPath(s.base, rootName)
+		target := afero.FullBaseFsPath(s.base, p)
+		return target == root || strings.HasPrefix(target, strings.TrimRight(root, string(filepath.Separator))+string(filepath.Separator)), nil
+	}
+	root, err := filepath.EvalSymlinks(afero.FullBaseFsPath(s.base, rootName))
 	if err != nil {
 		return false, err
 	}
@@ -157,36 +173,66 @@ func (s *ScopedFs) within(p string) (bool, error) {
 		prefix += string(filepath.Separator)
 	}
 
-	if !s.private && IsPrivatePath(resolved) {
+	// Even internal callers must use an explicit private path. Never allow
+	// links inside staging to redirect a private write or a cleanup operation.
+	if !IsPrivatePath(p) && IsPrivatePath(resolved) {
 		return false, nil
+	}
+	if s.private && IsPrivatePath(p) {
+		path := afero.FullBaseFsPath(s.base, filepath.Clean(p))
+		for IsPrivatePath(path) {
+			i, e := os.Lstat(path)
+			if e != nil && !os.IsNotExist(e) {
+				return false, e
+			}
+			if e == nil && i.Mode()&os.ModeSymlink != 0 {
+				return false, nil
+			}
+			parent := filepath.Dir(path)
+			if parent == path {
+				break
+			}
+			path = parent
+		}
 	}
 	return s.followExternal || resolved == root || strings.HasPrefix(resolved, prefix), nil
 }
 
 func (s *ScopedFs) Create(name string) (afero.File, error) {
-	if err := s.guard(name); err != nil {
-		return nil, err
-	}
-	return s.base.Create(name)
+	return s.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0666)
 }
 
 func (s *ScopedFs) Mkdir(name string, perm os.FileMode) error {
 	if err := s.guard(name); err != nil {
 		return err
 	}
-	return s.base.Mkdir(name, perm)
+	err := s.base.Mkdir(name, perm)
+	if err == nil {
+		s.changed(Change{Kind: "mkdir", Path: name})
+	}
+	return err
 }
 
 func (s *ScopedFs) MkdirAll(path string, perm os.FileMode) error {
 	if err := s.guard(path); err != nil {
 		return err
 	}
-	return s.base.MkdirAll(path, perm)
+	_, before := s.base.Stat(path)
+	err := s.base.MkdirAll(path, perm)
+	if err == nil && os.IsNotExist(before) {
+		s.changed(Change{Kind: "mkdir", Path: path})
+	}
+	return err
 }
 
 func (s *ScopedFs) Open(name string) (afero.File, error) {
 	if err := s.guard(name); err != nil {
 		return nil, err
+	}
+	if !s.private && s.policy != nil && s.policy.Read != nil {
+		if e := s.policy.Read(name); e != nil {
+			return nil, e
+		}
 	}
 	f, err := s.base.Open(name)
 	if err != nil || s.private {
@@ -199,9 +245,33 @@ func (s *ScopedFs) OpenFile(name string, flag int, perm os.FileMode) (afero.File
 	if err := s.guard(name); err != nil {
 		return nil, err
 	}
+	if !s.private && s.policy != nil && s.policy.Read != nil && flag&(os.O_WRONLY|os.O_TRUNC) == 0 {
+		if e := s.policy.Read(name); e != nil {
+			return nil, e
+		}
+	}
+	delta := int64(0)
+	if flag&os.O_TRUNC != 0 {
+		if i, e := s.base.Stat(name); e == nil && i.Mode().IsRegular() {
+			delta = -i.Size()
+		}
+	}
+	done, err := s.grow(name, delta)
+	if err != nil {
+		return nil, err
+	}
 	f, err := s.base.OpenFile(name, flag, perm)
-	if err != nil || s.private {
-		return f, err
+	if err != nil {
+		done(0)
+		return nil, err
+	}
+	done(delta)
+	f = s.wrapFile(f, name, flag)
+	if flag&os.O_TRUNC != 0 {
+		s.changed(Change{Kind: "write", Path: name})
+	}
+	if s.private {
+		return f, nil
 	}
 	return &privateFilteredFile{File: f}, nil
 }
@@ -210,14 +280,44 @@ func (s *ScopedFs) Remove(name string) error {
 	if err := s.guard(name); err != nil {
 		return err
 	}
-	return s.base.Remove(name)
+	n, e := TreeBytes(s, name)
+	if e != nil {
+		return e
+	}
+	done, e := s.grow(name, -n)
+	if e != nil {
+		return e
+	}
+	e = s.base.Remove(name)
+	if e == nil {
+		done(-n)
+		s.changed(Change{Kind: "delete", Path: name, Bytes: n})
+	} else {
+		done(0)
+	}
+	return e
 }
 
 func (s *ScopedFs) RemoveAll(path string) error {
 	if err := s.guard(path); err != nil {
 		return err
 	}
-	return s.base.RemoveAll(path)
+	n, e := TreeBytes(s, path)
+	if e != nil {
+		return e
+	}
+	done, e := s.grow(path, -n)
+	if e != nil {
+		return e
+	}
+	e = s.base.RemoveAll(path)
+	if e == nil {
+		done(-n)
+		s.changed(Change{Kind: "delete", Path: path, Bytes: n})
+	} else {
+		done(0)
+	}
+	return e
 }
 
 func (s *ScopedFs) Rename(oldname, newname string) error {
@@ -226,6 +326,29 @@ func (s *ScopedFs) Rename(oldname, newname string) error {
 	}
 	if err := s.guard(newname); err != nil {
 		return err
+	}
+	if oldname == newname {
+		return nil
+	}
+	if a, e := s.base.Stat(oldname); e == nil {
+		if b, e := s.base.Stat(newname); e == nil && os.SameFile(a, b) {
+			return s.base.Rename(oldname, newname)
+		}
+	}
+	if s.policy != nil && s.policy.Move != nil {
+		done, e := s.policy.Move(oldname, newname)
+		if e != nil {
+			return e
+		}
+		e = s.base.Rename(oldname, newname)
+		completed := done(e == nil)
+		if e == nil {
+			s.changed(Change{Kind: "rename", Path: newname, Previous: oldname})
+		}
+		if e == nil {
+			e = completed
+		}
+		return e
 	}
 	return s.base.Rename(oldname, newname)
 }

@@ -20,31 +20,38 @@ export async function fetchURL(
   opts: ApiOpts,
   auth = true
 ): Promise<Response> {
+  const target = new URL(`${baseURL}${url}`, window.location.origin);
+  if (
+    !url.startsWith("/api/") ||
+    target.origin !== window.location.origin ||
+    !target.pathname.startsWith(`${baseURL}/api/`)
+  )
+    throw new StatusError("Invalid API destination", 400);
   const authStore = useAuthStore();
-
-  if (auth) await ensureFreshToken();
-  const sentToken = authStore.jwt;
-  opts = opts || {};
-  opts.headers = opts.headers || {};
+  const sentToken = auth ? await ensureFreshToken() : "";
+  const { headers: provided, ...rest } = opts || {};
+  const headers = new Headers(provided);
+  if (sentToken) headers.set("X-Auth", sentToken);
+  else headers.delete("X-Auth");
 
   if (
-    opts.method === "POST" &&
+    rest.method === "POST" &&
     /^\/api\/(archive\/(create|extract)|convertx\/convert|share|downloads|clamav\/scan)/.test(
       url
     ) &&
-    !opts.headers["Idempotency-Key"]
+    !headers.has("Idempotency-Key")
   ) {
-    opts.headers["Idempotency-Key"] = operationID();
+    headers.set("Idempotency-Key", operationID());
   }
-  const { headers, ...rest } = opts;
+
   let res;
   try {
-    res = await fetch(`${baseURL}${url}`, {
-      headers: {
-        "X-Auth": authStore.jwt,
-        ...headers,
-      },
+    res = await fetch(target.href, {
       ...rest,
+      headers,
+      mode: "same-origin",
+      credentials: auth ? "same-origin" : "omit",
+      redirect: "error",
     });
   } catch (e) {
     // Check if the error is an intentional cancellation
@@ -55,7 +62,7 @@ export async function fetchURL(
   }
 
   if (
-    auth &&
+    sentToken &&
     authStore.jwt === sentToken &&
     res.headers.get("X-Renew-Token") === "true"
   ) {
@@ -82,11 +89,7 @@ export async function fetchURL(
 export async function fetchJSON<T>(url: string, opts?: any): Promise<T> {
   const res = await fetchURL(url, opts);
 
-  if (res.status >= 200 && res.status < 300) {
-    return res.json() as Promise<T>;
-  }
-
-  throw new StatusError(`${res.status} ${res.statusText}`, res.status);
+  return res.json() as Promise<T>;
 }
 
 export function removePrefix(url: string): string {
@@ -106,6 +109,26 @@ export function createURL(endpoint: string, searchParams = {}): string {
   url.search = new URLSearchParams(searchParams).toString();
 
   return url.toString();
+}
+
+// Paths here are already URL-encoded. The API splits on commas before
+// decoding each entry, so encoded commas in filenames must survive that split.
+export function downloadURL(
+  endpoint: string,
+  encodedPaths: string[],
+  format: DownloadFormat,
+  token?: string
+) {
+  const single = encodedPaths.length === 1;
+  const target = new URL(
+    baseURL + endpoint + (single ? encodedPaths[0] : "/"),
+    window.location.origin
+  );
+  if (!single && encodedPaths.length)
+    target.searchParams.set("files", encodedPaths.join(","));
+  if (format) target.searchParams.set("algo", format);
+  if (token) target.searchParams.set("token", token);
+  return target.href;
 }
 
 export function setSafeTimeout(callback: () => void, delay: number): number {

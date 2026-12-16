@@ -97,12 +97,8 @@ func normalizeConvertXURL(raw string) (string, error) {
 	}
 
 	parsed, err := url.Parse(cleaned)
-	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
-		return "", errors.New("ConvertX URL must be a valid absolute URL, for example http://convertx.lan:3000")
-	}
-
-	if parsed.Scheme != "http" && parsed.Scheme != "https" {
-		return "", errors.New("ConvertX URL must use http or https")
+	if err != nil || !validIntegrationBase(parsed) {
+		return "", errors.New("ConvertX requires a base HTTP(S) URL without credentials, query, or fragment")
 	}
 
 	return cleaned, nil
@@ -122,49 +118,45 @@ func convertXTimeout(raw string) time.Duration {
 }
 
 func testConvertXConnection(ctx context.Context, cfg settings.ConvertX) error {
+	return probeConvertX(ctx, cfg, nil)
+}
+
+func probeConvertX(ctx context.Context, cfg settings.ConvertX, diag *integrationDiagnostic) error {
 	base, err := normalizeConvertXURL(cfg.URL)
 	if err != nil {
 		return err
 	}
-
-	timeout := convertXTimeout(cfg.Timeout)
-	client := &http.Client{Timeout: timeout}
-
-	// The Convert to... action requires the ConvertX File Browser integration API,
-	// not only the browser UI. A reachable root page is not enough.
-	return probeConvertXURL(ctx, client, base+"/api/health", cfg.APIKey, true)
-}
-
-func probeConvertXURL(ctx context.Context, client *http.Client, targetURL string, apiKey string, integrationAPI bool) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	client := convertClient(cfg, convertXTimeout(cfg.Timeout))
+	defer client.CloseIdleConnections()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/health", nil)
 	if err != nil {
 		return err
 	}
-
-	addConvertXAuth(req, apiKey)
-
+	addConvertXAuth(req, cfg.APIKey)
 	res, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("failed to reach ConvertX: %w", err)
 	}
 	defer res.Body.Close()
-	if res.StatusCode >= 200 && res.StatusCode < 300 {
-		if integrationAPI {
-			var health map[string]json.RawMessage
-			if e := json.NewDecoder(io.LimitReader(res.Body, 1<<20)).Decode(&health); e != nil || health == nil {
-				return fmt.Errorf("ConvertX health endpoint returned incompatible JSON; the File Browser integration API is required")
-			}
-			if v, ok := health["success"]; ok && string(v) == "false" {
-				return fmt.Errorf("ConvertX health endpoint reported failure")
-			}
-		}
-		return nil
+	if res.StatusCode == http.StatusNotFound {
+		return errConvertXIntegrationAPINotFound
 	}
-	if integrationAPI && res.StatusCode == http.StatusNotFound {
-		return fmt.Errorf("%w at %s", errConvertXIntegrationAPINotFound, targetURL)
+	if res.StatusCode < 200 || res.StatusCode >= 300 {
+		return fmt.Errorf("ConvertX health check returned HTTP %d", res.StatusCode)
 	}
-
-	return fmt.Errorf("ConvertX returned HTTP %d for %s", res.StatusCode, targetURL)
+	body, err := io.ReadAll(io.LimitReader(res.Body, (1<<20)+1))
+	if err != nil {
+		return err
+	}
+	var health map[string]json.RawMessage
+	if len(body) > 1<<20 || json.Unmarshal(body, &health) != nil || health == nil {
+		return errors.New("ConvertX returned incompatible health JSON. The File Browser integration API is required")
+	}
+	diag.captureVersion(res.Header.Get("X-ConvertX-Version"), body)
+	if string(health["success"]) == "false" {
+		return errors.New("ConvertX health endpoint reported failure")
+	}
+	return nil
 }
 
 var convertXTargetsHandler = withUser(func(w http.ResponseWriter, r *http.Request, d *data) (int, error) {
@@ -182,7 +174,7 @@ var convertXTargetsHandler = withUser(func(w http.ResponseWriter, r *http.Reques
 
 	result, err := fetchConvertXTargets(r.Context(), d.settings.ConvertX, from)
 	if err != nil {
-		return http.StatusBadGateway, err
+		return http.StatusBadGateway, errors.New(redactDiagnostic(err.Error(), d))
 	}
 
 	return renderJSON(w, r, result)
@@ -197,7 +189,7 @@ var convertXConvertHandler = withUser(func(w http.ResponseWriter, r *http.Reques
 	}
 
 	request := convertXConvertRequest{}
-	if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+	if err := decodeBody(w, r, &request); err != nil {
 		return http.StatusBadRequest, err
 	}
 
@@ -206,19 +198,15 @@ var convertXConvertHandler = withUser(func(w http.ResponseWriter, r *http.Reques
 		return status, err
 	}
 
-	if strings.EqualFold(r.URL.Query().Get("sync"), "true") {
-		response, err := runConvertXConversionSync(r.Context(), d, plan)
-		if err != nil {
-			return errToStatus(err), err
-		}
-		return renderJSON(w, r, response)
-	}
-
 	if d.features != nil {
 		j, e := d.features.submit(d, "convert", plan, []string{plan.Source, plan.Destination})
 		if e != nil {
 			return errToStatus(e), e
 		}
+		if strings.EqualFold(r.URL.Query().Get("sync"), "true") {
+			return awaitSubmittedJob(w, r, d, j)
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.WriteHeader(http.StatusAccepted)
 		return renderJSON(w, r, convertXConvertResponse{JobID: j.ID, Status: "running", Source: plan.Source, Destination: plan.Destination, ConvertTo: plan.ConvertTo})
 	}
@@ -302,6 +290,9 @@ func prepareConvertXConversionPlan(request convertXConvertRequest, d *data) (*co
 		}
 	}
 
+	if !d.Check(destination) {
+		return nil, http.StatusForbidden, fberrors.ErrPermissionDenied
+	}
 	return &convertXConvertPlan{
 		Source:      source,
 		Destination: destination,
@@ -310,54 +301,6 @@ func prepareConvertXConversionPlan(request convertXConvertRequest, d *data) (*co
 		Converter:   converter,
 		Overwrite:   request.Overwrite,
 	}, http.StatusOK, nil
-}
-
-func runConvertXConversionSync(ctx context.Context, d *data, plan *convertXConvertPlan) (convertXConvertResponse, error) {
-	response := convertXConvertResponse{
-		Status:      "running",
-		Source:      plan.Source,
-		Destination: plan.Destination,
-		ConvertTo:   plan.ConvertTo,
-		Converter:   plan.Converter,
-	}
-
-	err := runPublicationHook(d, "upload", plan.Destination, func() error {
-		return convertXConvertAndSave(ctx, d, plan)
-	})
-	if err != nil {
-		return response, err
-	}
-
-	response.Status = "done"
-	response.Done = true
-	response.Message = fmt.Sprintf("Converted file saved to %s", plan.Destination)
-	return response, nil
-}
-
-func convertXConvertAndSave(ctx context.Context, d *data, plan *convertXConvertPlan) error {
-	file, err := d.user.Fs.Open(plan.Source)
-	if err != nil {
-		return err
-	}
-	defer file.Close()
-
-	submit, err := submitConvertXConversion(ctx, d.settings.ConvertX, filepath.Base(plan.Source), plan.From, plan.ConvertTo, plan.Converter, file)
-	if err != nil {
-		return err
-	}
-
-	download, err := waitForConvertXOutput(ctx, d.settings.ConvertX, submit)
-	if err != nil {
-		return err
-	}
-	defer download.Close()
-
-	_, err = writeFile(d.user.Fs, plan.Destination, download, d.settings.FileMode, d.settings.DirMode)
-	if err != nil {
-		return err
-	}
-
-	return nil
 }
 
 func fetchConvertXTargets(ctx context.Context, cfg settings.ConvertX, from string) (*convertXTargetsResponse, error) {
@@ -373,6 +316,7 @@ func fetchConvertXTargets(ctx context.Context, cfg settings.ConvertX, from strin
 
 	targetURL := base + "/api/conversions?from=" + url.QueryEscape(from)
 	client := convertClient(cfg, convertXTimeout(cfg.Timeout))
+	defer client.CloseIdleConnections()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
 		return nil, err
@@ -458,42 +402,6 @@ func submitConvertXConversion(ctx context.Context, cfg settings.ConvertX, fileNa
 	return &result, nil
 }
 
-func waitForConvertXOutput(ctx context.Context, cfg settings.ConvertX, submit *convertXSubmitResponse) (io.ReadCloser, error) {
-	base, err := normalizeConvertXURL(cfg.URL)
-	if err != nil {
-		return nil, err
-	}
-
-	client := convertClient(cfg, convertXTimeout(cfg.Timeout))
-	ticker := time.NewTicker(convertXJobPollInterval)
-	defer ticker.Stop()
-
-	for {
-		job, err := fetchConvertXJob(ctx, client, cfg.APIKey, base, submit.JobID)
-		if err != nil {
-			return nil, err
-		}
-
-		if strings.EqualFold(job.Status, "failed") || strings.EqualFold(job.Status, "error") {
-			return nil, convertXMessageError(job.Message)
-		}
-
-		if strings.EqualFold(job.Status, "completed") || strings.EqualFold(job.Status, "done") {
-			downloadURL := firstConvertXDownloadURL(job, submit.ExpectedOutput)
-			if downloadURL == "" {
-				return nil, errors.New("ConvertX completed the job but did not expose a converted output file")
-			}
-			return downloadConvertXOutput(ctx, client, cfg.APIKey, base, downloadURL)
-		}
-
-		select {
-		case <-ctx.Done():
-			return nil, fmt.Errorf("ConvertX conversion timed out: %w", ctx.Err())
-		case <-ticker.C:
-		}
-	}
-}
-
 func fetchConvertXJob(ctx context.Context, client *http.Client, apiKey, base, jobID string) (*convertXJobResponse, error) {
 	targetURL := base + "/api/jobs/" + url.PathEscape(jobID)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
@@ -529,9 +437,9 @@ func downloadConvertXOutput(ctx context.Context, client *http.Client, apiKey, ba
 	if err != nil {
 		return nil, err
 	}
-	if res.StatusCode < 200 || res.StatusCode >= 300 {
+	if res.StatusCode != http.StatusOK || res.ContentLength == 0 || res.Header.Get("Content-Range") != "" {
 		defer res.Body.Close()
-		return nil, convertXHTTPError(res)
+		return nil, fmt.Errorf("incomplete ConvertX output (HTTP %d)", res.StatusCode)
 	}
 
 	return res.Body, nil
@@ -548,8 +456,15 @@ func doConvertXJSON(client *http.Client, req *http.Request, target interface{}) 
 		return convertXHTTPError(res)
 	}
 
-	decoder := json.NewDecoder(res.Body)
-	if err := decoder.Decode(target); err != nil {
+	const metadataLimit = 4 << 20
+	body, err := io.ReadAll(io.LimitReader(res.Body, metadataLimit+1))
+	if err != nil {
+		return err
+	}
+	if len(body) > metadataLimit {
+		return errors.New("ConvertX response metadata exceeds 4 MiB")
+	}
+	if err := json.Unmarshal(body, target); err != nil {
 		return fmt.Errorf("failed to parse ConvertX response: %w", err)
 	}
 

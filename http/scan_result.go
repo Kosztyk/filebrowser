@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 type ScanResult struct {
@@ -47,6 +48,10 @@ func scannerHasError(value any) bool {
 	}
 }
 func explicitCleanJSON(value any) bool {
+	return cleanScannerRecord(value, false)
+}
+
+func cleanScannerRecord(value any, item bool) bool {
 	switch v := value.(type) {
 	case string:
 		return explicitCleanText(v)
@@ -54,56 +59,65 @@ func explicitCleanJSON(value any) bool {
 		if len(v) == 0 {
 			return false
 		}
-		for _, item := range v {
-			if !explicitCleanJSON(item) {
+		for _, child := range v {
+			if !cleanScannerRecord(child, true) {
 				return false
 			}
 		}
 		return true
 	case map[string]any:
-		direct, nested := false, false
+		evidence := false
 		for key, raw := range v {
 			name := normalizeClamAVKey(key)
-			if name == "success" {
-				if b, ok := raw.(bool); ok && !b {
+			switch {
+			case name == "success" || name == "scanned" || name == "completed":
+				if raw != true {
 					return false
 				}
-			}
-			if (name == "error" || name == "errors") && scannerHasError(raw) {
-				return false
-			}
-			if isInfectionBoolKey(name) {
-				if b, ok := raw.(bool); ok {
-					if b {
-						return false
-					}
-					direct = true
+			case name == "skipped" || name == "pending" || name == "partial":
+				if raw != false {
+					return false
 				}
-			}
-			if name == "status" || name == "scan_status" || name == "scan_result" || name == "result" {
+			case name == "error" || name == "errors" || isThreatFieldKey(name):
+				if scannerHasError(raw) {
+					return false
+				}
+			case isInfectionBoolKey(name):
+				if raw != false {
+					return false
+				}
+				evidence = true
+			case name == "clean" || name == "is_clean":
+				if raw != true {
+					return false
+				}
+				evidence = true
+			case name == "status" || name == "scan_status" || name == "scan_result" || name == "result":
 				if text, ok := raw.(string); ok {
-					if explicitCleanText(text) {
-						direct = true
-					} else if text != "" && !strings.EqualFold(text, "success") {
+					text = strings.ToLower(strings.TrimSpace(text))
+					if text == "success" || (text == "ok" && name == "status" && !item) {
+						// A top-level API health/status field alone is not a scan.
+						continue
+					}
+					if !explicitCleanText(text) {
 						return false
 					}
+				} else if (name != "result" && name != "scan_result") || !cleanScannerRecord(raw, true) {
+					return false
 				}
-			}
-			switch name {
-			case "data", "results", "files", "scans", "result", "scan_result":
-				switch raw.(type) {
-				case []any, map[string]any:
-					nested = true
-					if !explicitCleanJSON(raw) {
-						return false
-					}
+				evidence = true
+			case name == "data" || name == "results" || name == "files" || name == "scans":
+				if !cleanScannerRecord(raw, true) {
+					return false
 				}
+				evidence = true
 			}
 		}
-		return direct || nested
+		return evidence
 	}
 	return false
 }
+
 func scanUpload(ctx context.Context, fs afero.Fs, path string, cfg settings.ClamAV, names ...string) (ScanResult, error) {
 	if !cfg.Enabled {
 		return ScanResult{Status: "disabled", Message: "Automatic scanning is disabled"}, nil
@@ -114,6 +128,12 @@ func scanUpload(ctx context.Context, fs afero.Fs, path string, cfg settings.Clam
 	if cfg.OversizePolicy == "" {
 		cfg.OversizePolicy = "skip"
 	}
+	duration, err := time.ParseDuration(cfg.ScanTimeout)
+	if err != nil || duration <= 0 {
+		duration = 30 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(ctx, duration)
+	defer cancel()
 	info, e := fs.Stat(path)
 	if e != nil {
 		return ScanResult{Status: "error", Message: e.Error()}, e
@@ -149,7 +169,7 @@ func scanUpload(ctx context.Context, fs afero.Fs, path string, cfg settings.Clam
 	}
 	return r, e
 }
-func writeScannedFile(ctx context.Context, fs afero.Fs, dest string, in io.Reader, cfg settings.ClamAV, mode, dirMode os.FileMode) (os.FileInfo, ScanResult, error) {
+func writeScannedFile(ctx context.Context, fs afero.Fs, dest string, in io.Reader, cfg settings.ClamAV, mode, dirMode os.FileMode, expected ...*files.FileVersion) (os.FileInfo, ScanResult, error) {
 	b := make([]byte, 16)
 	if _, e := rand.Read(b); e != nil {
 		return nil, ScanResult{}, e
@@ -159,6 +179,10 @@ func writeScannedFile(ctx context.Context, fs afero.Fs, dest string, in io.Reade
 		return nil, ScanResult{}, e
 	}
 	defer func() { _ = s.Abort() }()
+	if len(expected) > 0 && expected[0] != nil && s.Before != *expected[0] {
+		_ = f.Close()
+		return nil, ScanResult{}, files.ErrWriteConflict
+	}
 	_, e = io.Copy(f, in)
 	if e == nil {
 		e = f.Sync()

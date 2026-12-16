@@ -10,7 +10,13 @@ import { encodePath } from "@/utils/url";
 import buttons from "@/utils/buttons";
 let sequence = 0;
 const processing = new Set(["received", "scanning", "committing"]),
-  working = new Set(["queued", "uploading", "pausing", ...processing]);
+  working = new Set([
+    "queued",
+    "uploading",
+    "pausing",
+    "verifying",
+    ...processing,
+  ]);
 const beforeUnload = (event: BeforeUnloadEvent) => {
   event.preventDefault();
 };
@@ -35,6 +41,7 @@ export const useUploadStore = defineStore("upload", () => {
     pendingUploadCount = computed(() => activeUploads.value.size);
   function applyInfo(item: Upload, info: ServerUpload) {
     item.serverID = info.id;
+    item.expiresAt = info.expiresAt;
     item.sentBytes = info.offset;
     item.rawProgress.sentBytes = info.offset;
     item.scan = info.scan;
@@ -47,14 +54,17 @@ export const useUploadStore = defineStore("upload", () => {
       !running.value.has(item.id)
         ? "needs_file"
         : info.status;
-    if (info.status === "ready") item.file = null;
+    if (
+      ["ready", "cancelled", "expired", "rejected", "infected"].includes(
+        info.status
+      )
+    )
+      item.file = null;
   }
-  function progress(
-    item: Upload,
-    event: { loaded: number; state?: string; info?: ServerUpload; id?: string }
-  ) {
+  function progress(item: Upload, event: transfers.UploadProgress) {
     item.rawProgress.sentBytes = event.loaded;
     if (event.id) item.serverID = event.id;
+    if (event.expiresAt) item.expiresAt = event.expiresAt;
     if (event.state) item.status = event.state;
     if (event.info) applyInfo(item, event.info);
   }
@@ -66,12 +76,7 @@ export const useUploadStore = defineStore("upload", () => {
     running.value.add(item.id);
     item.status = retryProcessing ? "received" : "uploading";
     item.message = "";
-    const report = (e: {
-      loaded: number;
-      state?: string;
-      info?: ServerUpload;
-      id?: string;
-    }) => progress(item, e);
+    const report = (e: transfers.UploadProgress) => progress(item, e);
     try {
       if (retryProcessing && item.serverID) {
         const r = await transfers.retryProcessing(item.serverID, report);
@@ -83,7 +88,8 @@ export const useUploadStore = defineStore("upload", () => {
           item.overwrite,
           report,
           item.id,
-          item.serverID
+          item.serverID,
+          { expectedVersion: item.expectedVersion, keepBoth: item.keepBoth }
         );
         if (owner !== auth.user?.id) return;
         if (r && typeof r === "object" && "scan" in r)
@@ -122,6 +128,10 @@ export const useUploadStore = defineStore("upload", () => {
           item.status = "failed";
         }
       }
+      if (error instanceof transfers.FileMismatchError) {
+        item.file = null;
+        item.status = "needs_file";
+      }
       item.message = error instanceof Error ? error.message : String(error);
       showError?.(error instanceof Error ? error : String(error));
     } finally {
@@ -146,7 +156,8 @@ export const useUploadStore = defineStore("upload", () => {
     name: string,
     file: File | null,
     overwrite: boolean,
-    type: ResourceType
+    type: ResourceType,
+    options: { expectedVersion?: FileVersion; keepBoth?: boolean } = {}
   ) {
     const previous = file ? resumeFor(path, file) : undefined;
     if (previous && file) {
@@ -155,6 +166,7 @@ export const useUploadStore = defineStore("upload", () => {
       return;
     }
     allUploads.value.push({
+      ...options,
       id: "local-" + Date.now() + "-" + ++sequence,
       path,
       name,
@@ -224,13 +236,14 @@ export const useUploadStore = defineStore("upload", () => {
         i.file = null;
       }
     for (const i of allUploads.value.filter(
-      (i) => !["ready", "cancelled", "expired"].includes(i.status)
+      (i) => !["ready", "cancelled", "expired", "rejected"].includes(i.status)
     ))
       await cancel(i);
   }
   async function clearCompleted() {
     for (const i of [...allUploads.value]) {
-      if (!["ready", "cancelled", "expired"].includes(i.status)) continue;
+      if (!["ready", "cancelled", "expired", "rejected"].includes(i.status))
+        continue;
       if (i.serverID) {
         try {
           await transfers.cancel(i.id, i.serverID, true);

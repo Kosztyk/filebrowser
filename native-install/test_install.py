@@ -286,3 +286,81 @@ class UploadJournalTests(NativeInstallerTests):
 
 if __name__ == "__main__":
     unittest.main()
+
+class ObjectStorageNativeTests(unittest.TestCase):
+    setUp = NativeInstallerTests.setUp
+    control = NativeInstallerTests.control
+    upgrade = NativeInstallerTests.upgrade
+
+    def object_sidecars(self):
+        database=self.root / migration.OBJECT_DATABASE.lstrip('/')
+        database.write_bytes(b'original object namespace')
+        tails=self.root / (migration.OBJECT_DATABASE+'.tails').lstrip('/')
+        tails.mkdir();(tails/'acknowledged.tail').write_bytes(b'original acknowledged tail')
+        artifacts=self.root / (migration.UPLOAD_JOURNAL+'.artifacts').lstrip('/')
+        artifacts.mkdir();(artifacts/'ready.zip').write_bytes(b'original prepared archive')
+        return database,tails,artifacts
+
+    def test_failed_upgrade_restores_namespace_tails_and_artifacts(self):
+        database,tails,artifacts=self.object_sidecars()
+        attempts=[]
+        def control(*arguments,**kwargs):
+            if arguments[0]=='start' and not attempts:
+                attempts.append(True);database.write_bytes(b'new schema')
+                (tails/'acknowledged.tail').write_bytes(b'changed')
+                (tails/'unacknowledged.tail').write_bytes(b'new')
+                (artifacts/'ready.zip').write_bytes(b'changed')
+                self.running=False
+                return subprocess.CompletedProcess(arguments,1,'','simulated startup failure')
+            return self.control(*arguments,**kwargs)
+        with patch.object(migration,'SYSTEM_ROOT',self.root),patch.object(migration,'systemctl',control),patch.object(migration,'active',lambda:self.running),contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(RuntimeError):installer.upgrade_existing(self.new)
+        self.assertEqual(database.read_bytes(),b'original object namespace')
+        self.assertEqual((tails/'acknowledged.tail').read_bytes(),b'original acknowledged tail')
+        self.assertFalse((tails/'unacknowledged.tail').exists())
+        self.assertEqual((artifacts/'ready.zip').read_bytes(),b'original prepared archive')
+        self.assertTrue(self.running)
+
+    def test_portable_object_backup_and_isolated_test_restore(self):
+        self.object_sidecars()
+        old_data=(self.root/'mnt/data/sample.txt').read_bytes()
+        object_root=self.root/migration.OBJECT_DATA.lstrip('/');object_root.mkdir(parents=True)
+        (self.root/'etc/filebrowser.json').write_text(json.dumps({'database':migration.DATABASE,'root':migration.OBJECT_DATA}))
+        commands=[]
+        def object_command(*arguments):
+            commands.append(arguments)
+            if arguments[0]=='status':return {'enabled':True,'prefix':'original'}
+            if arguments[0]=='export':Path(arguments[-1]).write_bytes(b'portable object fixture')
+        with patch.object(migration,'SYSTEM_ROOT',self.root),patch.object(migration,'systemctl',self.control),patch.object(migration,'active',lambda:self.running),patch.object(migration,'run_object_command',object_command),contextlib.redirect_stdout(io.StringIO()):
+            archive=migration.backup(self.root/'archives')
+        self.assertEqual((self.root/'mnt/data/sample.txt').read_bytes(),old_data)
+        manifest=migration.read_manifest(archive)
+        self.assertTrue(manifest['object_storage_export'])
+        target=self.root/'restored';target.mkdir()
+        def import_command(*arguments):
+            commands.append(arguments)
+            if arguments[0]=='import':self.assertEqual(migration.local(migration.OBJECT_EXPORT).read_bytes(),b'portable object fixture')
+        with patch.object(migration,'SYSTEM_ROOT',target),patch.object(migration,'systemctl',self.control),patch.object(migration,'run_object_command',import_command),contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError,'dedicated prefix'):migration.restore(archive,str(self.new),object_prefix='original')
+            self.assertFalse((target/'root/filebrowser.db').exists())
+            migration.restore(archive,str(self.new),object_prefix='isolated-test')
+        self.assertIn(('configure','--prefix','isolated-test'),commands)
+        self.assertFalse((target/migration.OBJECT_EXPORT.lstrip('/')).exists())
+        self.assertEqual((target/migration.OBJECT_DATABASE.lstrip('/')).read_bytes(),b'original object namespace')
+        self.assertTrue((target/migration.OBJECT_DATA.lstrip('/')).is_dir())
+
+    def test_state_only_object_clone_is_rejected_and_source_restarted(self):
+        self.object_sidecars()
+        with patch.object(migration,'SYSTEM_ROOT',self.root),patch.object(migration,'systemctl',self.control),patch.object(migration,'active',lambda:self.running),patch.object(migration,'run_object_command',return_value={'enabled':True,'prefix':'original'}),contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError,'full portable backup'):migration.backup(self.root/'archives',state_only=True)
+        self.assertTrue(self.running)
+        self.assertFalse(list((self.root/'archives').glob('*.tar.gz')))
+
+    def test_environment_file_is_parsed_without_shell_execution(self):
+        marker=self.root/'must-not-exist'
+        (self.root/'etc/filebrowser.env').write_text('FILEBROWSER_S3_ACCESS_KEY_ID="example-key"\nFILEBROWSER_S3_SECRET_ACCESS_KEY=\'literal$(touch '+str(marker)+')\'\n')
+        with patch.object(migration,'SYSTEM_ROOT',self.root):
+            result=migration.service_environment()
+        self.assertEqual(result['FILEBROWSER_S3_ACCESS_KEY_ID'],'example-key')
+        self.assertIn('$(touch',result['FILEBROWSER_S3_SECRET_ACCESS_KEY'])
+        self.assertFalse(marker.exists())

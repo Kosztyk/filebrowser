@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - "master"
+      - "release/**"
     tags:
       - "v*"
   pull_request:
@@ -122,6 +123,9 @@ jobs:
         with:
           version: "3.54.0"
       - run: task build
+      - run: python3 -m unittest discover -s native-install -p "test_*.py"
+      - run: python3 validation/cli_edges.py
+      - run: python3 validation/smoke-transfer.py
 
   release:
     name: Release

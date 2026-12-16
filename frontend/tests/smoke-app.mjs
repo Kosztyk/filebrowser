@@ -18,7 +18,7 @@ try {
     page.getByText("upgrade-transfer.bin", { exact: true }).first()
   ).toBeVisible();
   expect(errors).toEqual([]);
-  console.log("Production browser login and file listing: pass");
+  console.log("Local production-build browser login and file listing: pass");
 } finally {
   await browser.close();
 }

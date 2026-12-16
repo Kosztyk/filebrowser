@@ -1,14 +1,15 @@
 package fbhttp
 
 import (
-	"github.com/filebrowser/filebrowser/v2/files"
 	"log"
 	"net/http"
 	gopath "path"
 	"strconv"
+	"strings"
 
 	"github.com/tomasen/realip"
 
+	"github.com/filebrowser/filebrowser/v2/files"
 	"github.com/filebrowser/filebrowser/v2/rules"
 	"github.com/filebrowser/filebrowser/v2/runner"
 	"github.com/filebrowser/filebrowser/v2/settings"
@@ -19,9 +20,11 @@ import (
 type handleFunc func(w http.ResponseWriter, r *http.Request, d *data) (int, error)
 
 type data struct {
-	features    *featureRuntime
-	sessionID   string
-	idempotency string
+	features       *featureRuntime
+	apiCredential  *apiCredential
+	capabilityPath string
+	sessionID      string
+	idempotency    string
 	*runner.Runner
 	settings *settings.Settings
 	server   *settings.Server
@@ -50,6 +53,12 @@ func (d *data) Check(path string) bool {
 // Check, it ignores HideDotfiles: hiding dotfiles is a display preference, so
 // it must not stop a user from operating on a tree that contains one.
 func (d *data) CheckRules(path string) bool {
+	if d.capabilityPath != "" && !insidePath(d.capabilityPath, path) {
+		return false
+	}
+	if d.apiCredential != nil && !credentialPaths(d, path) {
+		return false
+	}
 	if files.IsPrivatePath(path) {
 		return false
 	}
@@ -100,10 +109,12 @@ func handle(fn handleFunc, prefix string, store *storage.Storage, server *settin
 
 		settings, err := store.Settings.Get()
 		if err != nil {
-			log.Fatalf("ERROR: couldn't get settings: %v\n", err)
+			log.Printf("settings unavailable (%T)", err)
+			http.Error(w, "settings unavailable", http.StatusServiceUnavailable)
 			return
 		}
 
+		w.Header().Set("Content-Security-Policy", contentSecurityPolicy())
 		var features *featureRuntime
 		if len(runtime) > 0 {
 			features = runtime[0]
@@ -118,7 +129,9 @@ func handle(fn handleFunc, prefix string, store *storage.Storage, server *settin
 
 		if status >= 400 || err != nil {
 			clientIP := realip.FromRequest(r)
-			log.Printf("%s: %v %s %v", r.URL.Path, status, clientIP, err)
+			// A URL or a nested transport error may contain a share capability,
+			// a filename, an upstream query string or a WOPI token.
+			log.Printf("%s %q status=%d peer=%q error=%T", r.Method, logRoute(r.URL.Path, prefix), status, clientIP, err)
 		}
 
 		if status != 0 {
@@ -132,4 +145,23 @@ func handle(fn handleFunc, prefix string, store *storage.Storage, server *settin
 	})
 
 	return stripPrefix(prefix, handler)
+}
+
+// Log a fixed category only. Many handlers receive a path with the API prefix removed.
+func logRoute(path, prefix string) string {
+	if prefix != "" {
+		return prefix
+	}
+	if strings.HasPrefix(path, "/wopi/") {
+		return "/wopi"
+	}
+	if strings.HasPrefix(path, "/api/") {
+		category, _, _ := strings.Cut(strings.TrimPrefix(path, "/api/"), "/")
+		switch category {
+		case "archive", "requests", "security", "catalog", "auth", "login", "renew", "signup", "sessions", "settings", "shares", "storage", "integrations", "diagnostics", "jobs", "object-storage", "tokens", "marks", "trash", "quarantine", "activity", "downloads", "uploads", "users", "collabora", "convertx", "erugo":
+			return "/api/" + category
+		}
+		return "/api"
+	}
+	return "/"
 }

@@ -12,12 +12,9 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	gopath "path"
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/mholt/archives"
 
 	fberrors "github.com/filebrowser/filebrowser/v2/errors"
 	"github.com/filebrowser/filebrowser/v2/settings"
@@ -121,11 +118,8 @@ func normalizeErugoURL(raw string) (string, error) {
 	}
 
 	parsed, err := url.Parse(cleaned)
-	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
-		return "", errors.New("erugo URL must be a valid absolute URL, for example http://erugo.lan:9998")
-	}
-	if parsed.Scheme != "http" && parsed.Scheme != "https" {
-		return "", errors.New("erugo URL must use http or https")
+	if err != nil || !validIntegrationBase(parsed) {
+		return "", errors.New("Erugo requires a base HTTP(S) URL without credentials, query, or fragment")
 	}
 
 	return cleaned, nil
@@ -189,12 +183,21 @@ func addErugoAuth(req *http.Request, apiKey string) {
 }
 
 func testErugoConnection(ctx context.Context, cfg settings.Erugo) error {
+	return probeErugo(ctx, cfg, nil)
+}
+
+func probeErugo(ctx context.Context, cfg settings.Erugo, diag *integrationDiagnostic) error {
 	base, err := normalizeErugoURL(cfg.URL)
 	if err != nil {
 		return err
 	}
 
-	client := &http.Client{Timeout: erugoTimeout(cfg.Timeout)}
+	if strings.TrimSpace(cfg.APIKey) == "" {
+		return errors.New("no Erugo API token is configured")
+	}
+	// A redirected validation request must never send a token to a different
+	// origin or pass on the strength of a login page returned by a proxy.
+	client := &http.Client{Timeout: erugoTimeout(cfg.Timeout), CheckRedirect: integrationRedirect}
 
 	healthReq, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/health", nil)
 	if err != nil {
@@ -204,10 +207,24 @@ func testErugoConnection(ctx context.Context, cfg settings.Erugo) error {
 	if err != nil {
 		return fmt.Errorf("failed to reach Erugo: %w", err)
 	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(healthRes.Body, 2048))
+	healthBody, readErr := io.ReadAll(io.LimitReader(healthRes.Body, 64<<10))
 	healthRes.Body.Close()
-	if healthRes.StatusCode < 200 || healthRes.StatusCode >= 400 {
+	if healthRes.StatusCode < 200 || healthRes.StatusCode >= 300 {
 		return fmt.Errorf("erugo health check returned HTTP %d", healthRes.StatusCode)
+	}
+
+	if readErr != nil || erugoHTMLResponse(healthRes, healthBody) {
+		return errors.New("Erugo health check did not return an API response")
+	}
+	diag.captureVersion(healthRes.Header.Get("X-Erugo-Version"), healthBody)
+	var health struct {
+		Success *bool  `json:"success"`
+		Status  string `json:"status"`
+	}
+	if json.Unmarshal(healthBody, &health) == nil {
+		if (health.Success != nil && !*health.Success) || strings.EqualFold(health.Status, "error") || strings.EqualFold(health.Status, "unhealthy") {
+			return errors.New("Erugo health endpoint reported failure")
+		}
 	}
 
 	// Validate that the integration endpoint exists and that the token is accepted.
@@ -229,7 +246,10 @@ func testErugoConnection(ctx context.Context, cfg settings.Erugo) error {
 		return fmt.Errorf("failed to reach Erugo integration endpoint: %w", err)
 	}
 	defer probeRes.Body.Close()
-	responseBody, _ := io.ReadAll(io.LimitReader(probeRes.Body, 4096))
+	responseBody, readErr := io.ReadAll(io.LimitReader(probeRes.Body, 4096))
+	if readErr != nil || erugoHTMLResponse(probeRes, responseBody) {
+		return errors.New("Erugo share route did not return an API response")
+	}
 
 	switch probeRes.StatusCode {
 	case http.StatusBadRequest, http.StatusUnprocessableEntity:
@@ -237,10 +257,10 @@ func testErugoConnection(ctx context.Context, cfg settings.Erugo) error {
 	case http.StatusUnauthorized, http.StatusForbidden:
 		return fmt.Errorf("erugo rejected the API token with HTTP %d", probeRes.StatusCode)
 	case http.StatusNotFound:
-		return fmt.Errorf("erugo integration endpoint was not found at %s", erugoShareEndpoint(cfg))
+		return errors.New("Erugo share route was not found (HTTP 404)")
 	default:
 		if probeRes.StatusCode < 200 || probeRes.StatusCode >= 300 {
-			return fmt.Errorf("erugo integration endpoint returned HTTP %d: %s", probeRes.StatusCode, strings.TrimSpace(string(responseBody)))
+			return fmt.Errorf("Erugo share route returned HTTP %d", probeRes.StatusCode)
 		}
 	}
 
@@ -257,19 +277,27 @@ func testErugoConnection(ctx context.Context, cfg settings.Erugo) error {
 		return fmt.Errorf("failed to reach Erugo reverse-share integration endpoint: %w", err)
 	}
 	defer reverseRes.Body.Close()
-	reverseBody, _ := io.ReadAll(io.LimitReader(reverseRes.Body, 4096))
+	reverseBody, readErr := io.ReadAll(io.LimitReader(reverseRes.Body, 4096))
+	if readErr != nil || erugoHTMLResponse(reverseRes, reverseBody) {
+		return errors.New("Erugo reverse-share route did not return an API response")
+	}
 	switch reverseRes.StatusCode {
 	case http.StatusBadRequest, http.StatusUnprocessableEntity:
 		return nil
 	case http.StatusUnauthorized, http.StatusForbidden:
 		return fmt.Errorf("erugo rejected the API token for reverse shares with HTTP %d", reverseRes.StatusCode)
 	case http.StatusNotFound:
-		return fmt.Errorf("erugo reverse-share integration endpoint was not found at %s", erugoReverseShareEndpoint(cfg))
+		return errors.New("Erugo reverse-share route was not found (HTTP 404)")
 	}
 	if reverseRes.StatusCode >= 200 && reverseRes.StatusCode < 300 {
 		return nil
 	}
-	return fmt.Errorf("erugo reverse-share endpoint returned HTTP %d: %s", reverseRes.StatusCode, strings.TrimSpace(string(reverseBody)))
+	return fmt.Errorf("Erugo reverse-share route returned HTTP %d", reverseRes.StatusCode)
+}
+
+func erugoHTMLResponse(res *http.Response, body []byte) bool {
+	return strings.HasPrefix(strings.ToLower(res.Header.Get("Content-Type")), "text/html") ||
+		strings.HasPrefix(http.DetectContentType(body), "text/html")
 }
 
 var erugoShareConfigHandler = withPermShare(func(w http.ResponseWriter, r *http.Request, d *data) (int, error) {
@@ -288,13 +316,18 @@ var settingsErugoTestHandler = withAdmin(func(w http.ResponseWriter, r *http.Req
 	cfg := d.settings.Erugo
 	if r.Body != nil {
 		defer r.Body.Close()
-		decoder := json.NewDecoder(r.Body)
-		if err := decoder.Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
+		var submitted settings.Erugo
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&submitted); err == nil {
+			if err = restoreSavedErugoKey(&submitted, d.settings.Erugo); err != nil {
+				return http.StatusBadRequest, err
+			}
+			cfg = submitted
+		} else if !errors.Is(err, io.EOF) {
 			return http.StatusBadRequest, err
 		}
 	}
 	if err := testErugoConnection(r.Context(), cfg); err != nil {
-		return http.StatusBadGateway, err
+		return http.StatusBadGateway, errors.New(redactDiagnostic(err.Error(), d))
 	}
 	return renderJSON(w, r, erugoTestResponse{Status: "OK", Message: "erugo connection successful"})
 })
@@ -332,10 +365,15 @@ var erugoReverseShareHandler = withPermShare(func(w http.ResponseWriter, r *http
 
 	created, err := createErugoReverseShare(r.Context(), d.settings.Erugo, body)
 	if err != nil {
-		if status := erugoUpstreamStatus(err); status != 0 {
-			return status, err
+		status := erugoUpstreamStatus(err)
+		if status == 0 {
+			status = http.StatusBadGateway
 		}
-		return http.StatusBadGateway, err
+		return status, errors.New(redactDiagnostic(err.Error(), d))
+	}
+	created.Message = redactDiagnostic(created.Message, d)
+	if d.features != nil {
+		d.features.activity(Activity{Owner: d.user.ID, Scope: scopeOf(d), Kind: "erugo_reverse_share", Message: "Erugo invitation created"})
 	}
 	return renderJSON(w, r, created)
 })
@@ -369,12 +407,15 @@ func createErugoReverseShare(ctx context.Context, cfg settings.Erugo, body erugo
 	req.Header.Set("Content-Type", "application/json")
 	addErugoAuth(req, cfg.APIKey)
 
-	res, err := (&http.Client{}).Do(req)
+	res, err := (&http.Client{CheckRedirect: integrationRedirect}).Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("erugo reverse-share request failed: %w", err)
 	}
 	defer res.Body.Close()
-	responseBody, _ := io.ReadAll(io.LimitReader(res.Body, 64*1024))
+	responseBody, err := io.ReadAll(io.LimitReader(res.Body, (64<<10)+1))
+	if err != nil || len(responseBody) > 64<<10 {
+		return nil, errors.New("invalid or oversized Erugo response")
+	}
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
 		status := http.StatusBadGateway
 		if res.StatusCode >= 400 && res.StatusCode < 500 {
@@ -405,7 +446,7 @@ func createErugoReverseShare(ctx context.Context, cfg settings.Erugo, body erugo
 	}, nil
 }
 
-func createErugoShare(ctx context.Context, d *data, requestedPath string, body share.CreateBody) (*erugoCreatedShare, error) {
+func createErugoShare(ctx context.Context, d *data, requestedPath string, body share.CreateBody, jobState *erugoJobContext) (*erugoCreatedShare, error) {
 	cfg := d.settings.Erugo
 	base, err := normalizeErugoURL(cfg.URL)
 	if err != nil {
@@ -443,122 +484,52 @@ func createErugoShare(ctx context.Context, d *data, requestedPath string, body s
 	requestCtx, cancel := context.WithTimeout(ctx, uploadTimeout)
 	defer cancel()
 
-	var (
-		requestBody   io.Reader
-		contentType   string
-		contentLength int64
-	)
-
-	jobState, _ := ctx.Value(erugoContextKey{}).(*erugoJobContext)
-	switch {
-	case info.IsDir() && jobState != nil && jobState.prepared != "":
-		prefix, suffix, kind, e := buildErugoMultipartEnvelope(filename, body, cfg, shareName)
-		if e != nil {
-			return nil, e
-		}
-		fd, e := os.Open(jobState.prepared)
-		if e != nil {
-			return nil, e
-		}
-		defer fd.Close()
-		stat, e := fd.Stat()
-		if e != nil {
-			return nil, e
-		}
-		requestBody = io.MultiReader(bytes.NewReader(prefix), fd, bytes.NewReader(suffix))
-		contentType = kind
-		contentLength = int64(len(prefix)+len(suffix)) + stat.Size()
-	case info.IsDir():
-		// Folder size is not known until the ZIP is produced, so folders still use
-		// a temporary multipart file. Regular files use the zero-copy streaming
-		// path below and do not consume an additional file-sized amount of /tmp.
-		tmp, err := os.CreateTemp("", "filebrowser-erugo-share-*.multipart")
-		if err != nil {
-			return nil, err
-		}
-		cleanup := func() {
-			_ = tmp.Close()
-			_ = os.Remove(tmp.Name())
-		}
-		defer cleanup()
-
-		writer := multipart.NewWriter(tmp)
-		part, err := writer.CreateFormFile("file", filename)
-		if err != nil {
-			_ = writer.Close()
-			return nil, err
-		}
-
-		commonDir := gopath.Dir(requestedPath)
-		allFiles, err := getFiles(d, requestedPath, commonDir)
-		if err != nil {
-			_ = writer.Close()
-			return nil, err
-		}
-		if len(allFiles) == 0 {
-			_ = writer.Close()
-			return nil, os.ErrNotExist
-		}
-		if err := (archives.Zip{}).Archive(requestCtx, part, allFiles); err != nil {
-			_ = writer.Close()
-			return nil, err
-		}
-		if err := writeErugoShareFields(writer, body, cfg, shareName); err != nil {
-			_ = writer.Close()
-			return nil, err
-		}
-		contentType = writer.FormDataContentType()
-		if err := writer.Close(); err != nil {
-			return nil, err
-		}
-
-		stat, err := tmp.Stat()
-		if err != nil {
-			return nil, err
-		}
-		if _, err := tmp.Seek(0, io.SeekStart); err != nil {
-			return nil, err
-		}
-		requestBody = tmp
-		contentLength = stat.Size()
-	default:
-		// Build only the small multipart envelope in memory, then stream the
-		// original file directly between the prefix and suffix. The request still
-		// has an exact Content-Length, so PHP/Apache does not receive chunked
-		// multipart data, but File Browser no longer creates a second 2+ GB copy.
-		prefix, suffix, multipartType, err := buildErugoMultipartEnvelope(filename, body, cfg, shareName)
-		if err != nil {
-			return nil, err
-		}
-		file, err := d.user.Fs.Open(requestedPath)
-		if err != nil {
-			return nil, err
-		}
-		cleanup := func() { _ = file.Close() }
-		defer cleanup()
-
-		requestBody = io.MultiReader(bytes.NewReader(prefix), file, bytes.NewReader(suffix))
-		contentType = multipartType
-		contentLength = int64(len(prefix)) + info.Size() + int64(len(suffix))
-		if contentLength < int64(len(prefix)+len(suffix)) {
-			return nil, errors.New("erugo share failed: invalid source file size")
-		}
+	// Only the multipart envelope is buffered. Both regular files and
+	// prepared archives are streamed once with their exact content length.
+	if jobState == nil || info.IsDir() != (jobState.prepared.ID != "") {
+		return nil, errors.New("Erugo source changed or was not prepared")
 	}
-
-	if jobState != nil {
-		if e := jobState.f.phase(jobState.j, "submitting"); e != nil {
+	prefix, suffix, contentType, err := buildErugoMultipartEnvelope(filename, body, cfg, shareName)
+	if err != nil {
+		return nil, err
+	}
+	var file interface {
+		io.ReadCloser
+		Stat() (os.FileInfo, error)
+	}
+	if info.IsDir() {
+		fd, e := jobState.f.openArtifact(jobState.prepared)
+		if e != nil {
 			return nil, e
 		}
-		requestBody = erugoProgressReader{requestCtx, requestBody, jobState, contentLength}
+		if e = validateArtifact(requestCtx, fd, jobState.prepared, jobState.work, d, d); e != nil {
+			_ = fd.Close()
+			return nil, e
+		}
+		file = fd
+	} else {
+		file, err = d.user.Fs.Open(requestedPath)
 	}
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	stat, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	contentLength := int64(len(prefix)+len(suffix)) + stat.Size()
+	if !stat.Mode().IsRegular() || contentLength < int64(len(prefix)+len(suffix)) {
+		return nil, errors.New("erugo share failed: invalid source file")
+	}
+	stream := io.MultiReader(bytes.NewReader(prefix), file, bytes.NewReader(suffix))
+	requestBody := erugoProgressReader{requestCtx, stream, jobState, contentLength}
 	req, err := http.NewRequestWithContext(requestCtx, http.MethodPost, base+erugoShareEndpoint(cfg), requestBody)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", contentType)
-	if jobState != nil {
-		req.Header.Set("Idempotency-Key", jobState.j.ID)
-	}
+	req.Header.Set("Idempotency-Key", jobState.j.ID)
 	req.ContentLength = contentLength
 	addErugoAuth(req, cfg.APIKey)
 
@@ -583,13 +554,19 @@ func createErugoShare(ctx context.Context, d *data, requestedPath string, body s
 
 	// The request context is the upload deadline. Leaving Client.Timeout unset
 	// avoids a second, shorter timeout cutting off multi-gigabyte transfers.
-	client := &http.Client{}
+	if e := jobState.f.phase(jobState.j, "submitting"); e != nil {
+		return nil, e
+	}
+	client := &http.Client{CheckRedirect: integrationRedirect}
 	res, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("erugo share failed after %s: %w", time.Since(started).Round(time.Second), err)
 	}
 	defer res.Body.Close()
-	responseBody, _ := io.ReadAll(io.LimitReader(res.Body, 64*1024))
+	responseBody, err := io.ReadAll(io.LimitReader(res.Body, (64<<10)+1))
+	if err != nil || len(responseBody) > 64<<10 {
+		return nil, errors.New("invalid or oversized Erugo response")
+	}
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
 		duration := time.Since(started).Round(time.Second)
 		message := erugoErrorMessage(responseBody)
@@ -625,8 +602,9 @@ func createErugoShare(ctx context.Context, d *data, requestedPath string, body s
 		return nil, fmt.Errorf("erugo returned invalid JSON: %w", err)
 	}
 	shareURL := extractErugoShareURL(erugoResponse)
-	if shareURL == "" {
-		return nil, errors.New("erugo did not return a share URL")
+	link, err := url.Parse(shareURL)
+	if err != nil || (link.Scheme != "http" && link.Scheme != "https") || link.Hostname() == "" || link.User != nil {
+		return nil, errors.New("erugo did not return a valid HTTP(S) share URL")
 	}
 
 	log.Printf("erugo share upload completed: path=%q bytes=%d duration=%s", requestedPath, contentLength, time.Since(started).Round(time.Second))
@@ -703,9 +681,9 @@ func erugoExpiryHours(body share.CreateBody, cfg settings.Erugo) int {
 		if err == nil && num > 0 {
 			switch strings.ToLower(strings.TrimSpace(body.Unit)) {
 			case "seconds":
-				return maxInt(1, int((time.Duration(num)*time.Second+time.Hour-1)/time.Hour))
+				return max(1, int((time.Duration(num)*time.Second+time.Hour-1)/time.Hour))
 			case "minutes":
-				return maxInt(1, int((time.Duration(num)*time.Minute+time.Hour-1)/time.Hour))
+				return max(1, int((time.Duration(num)*time.Minute+time.Hour-1)/time.Hour))
 			case "days":
 				return num * 24
 			default:
@@ -781,11 +759,4 @@ func erugoErrorMessage(responseBody []byte) string {
 	}
 
 	return trimmed
-}
-
-func maxInt(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
 }

@@ -7,30 +7,38 @@ import (
 	"github.com/filebrowser/filebrowser/v2/settings"
 )
 
-func contentSecurityPolicy(cfg settings.Collabora) string {
-	if !cfg.Enabled || strings.TrimSpace(cfg.URL) == "" {
-		return `default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; worker-src 'self' blob:; media-src 'self' blob:; frame-src 'self' blob:;`
-	}
+const cspBoundary = "base-uri 'self'; frame-ancestors 'self'; object-src 'self' blob:; "
 
-	origins := collaboraCSPOrigins(cfg.URL)
-	parts := []string{
-		"default-src 'self'",
-		"style-src 'self' 'unsafe-inline'",
-		"script-src 'self'",
-		"img-src 'self' data: blob:",
-		"font-src 'self' data:",
-		"worker-src 'self' blob:",
-		"media-src 'self' blob:",
-		"frame-src 'self' blob: " + strings.Join(origins, " "),
-		"connect-src 'self' " + strings.Join(origins, " "),
-	}
+func contentSecurityPolicy() string {
+	// The API and file content endpoints do not serve executable documents.
+	return cspBoundary + "default-src 'self'; script-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; worker-src 'self' blob:;"
+}
 
-	return strings.Join(parts, "; ") + ";"
+func pageCSP(cfg settings.Collabora, nonce string, captcha bool) string {
+	// Vite's feature probe imports a data module. Trust the initiating nonced
+	// scripts and their module imports in CSP3 browsers, without enabling inline JS.
+	frame := "frame-src 'self' blob:"
+	connect := "connect-src 'self' blob: data:"
+	if cfg.Enabled {
+		for _, origin := range collaboraCSPOrigins(cfg.URL) {
+			frame += " " + origin
+			connect += " " + origin
+		}
+	}
+	if captcha {
+		frame += " https://www.google.com https://recaptcha.google.com https://www.recaptcha.net"
+		connect += " https://www.google.com https://www.recaptcha.net https://www.gstatic.com"
+	}
+	return cspBoundary + strings.Join([]string{
+		"default-src 'self'", "script-src 'nonce-" + nonce + "' 'strict-dynamic' 'self'",
+		"style-src 'self' 'unsafe-inline'", "img-src 'self' data: blob: https:", "font-src 'self' data:",
+		"worker-src 'self' blob:", "media-src 'self' blob:", "manifest-src 'self' blob:", frame, connect,
+	}, "; ") + ";"
 }
 
 func collaboraCSPOrigins(raw string) []string {
 	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || u.Scheme == "" || u.Host == "" {
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.User != nil || strings.ContainsAny(u.Host, ";,\t\r\n ") {
 		return []string{}
 	}
 

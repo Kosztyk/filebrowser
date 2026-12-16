@@ -21,6 +21,22 @@ describe("Markdown with KaTeX 0.19", () => {
     expect(document.querySelector('[href^="javascript:"]')).toBeNull();
   });
 
+  it("prevents embedded document controls, remote resources, and application styles", async () => {
+    const html = await renderMarkdown(
+      "<style>div { display:none }</style><form><input><button>Send</button></form>" +
+        '<p class="modal" contenteditable style="color:red">Text</p>' +
+        '<img src="https://images.example/file"><svg></svg>\n\n[read](https://example.org)'
+    );
+    const document = new DOMParser().parseFromString(html, "text/html");
+    expect(
+      document.querySelector(
+        "style,form,input,button,svg,[class],[style],[contenteditable],[src]"
+      )
+    ).toBeNull();
+    expect(document.querySelector("a")?.href).toBe("https://example.org/");
+    expect(document.body.textContent).toContain("Text");
+  });
+
   it("handles invalid math without breaking the editor preview", async () => {
     expect(await renderMarkdown("$\\unknowncommand{x}$")).toContain(
       "unknowncommand"

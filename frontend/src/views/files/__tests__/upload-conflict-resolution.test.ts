@@ -136,6 +136,37 @@ describe("upload conflict resolution", () => {
     });
   });
 
+  it.each([FileListing, UploadPrompt])(
+    "ignores picker cancellation for both entry points",
+    async (component) => {
+      const bindings = setup(component);
+      await bindings.uploadInput({ currentTarget: { files: [] } });
+      await bindings.uploadInput({ currentTarget: { files: null } });
+      expect(harness.checkConflict).not.toHaveBeenCalled();
+      expect(harness.handleFiles).not.toHaveBeenCalled();
+    }
+  );
+
+  it("uses original indexes for unsorted decisions and ignores a second confirmation", async () => {
+    const files = [file("first"), file("second"), file("third")].map(
+      (f) => f.file
+    );
+    const input = { files, value: "selection" };
+    harness.checkConflict.mockResolvedValue([
+      conflict(0, ["origin"]),
+      conflict(2, ["origin"]),
+    ]);
+    await setup(UploadPrompt).uploadInput({ currentTarget: input });
+    expect(input.value).toBe("");
+    confirmPrompt([conflict(2, ["dest", "origin"]), conflict(0, ["dest"])]);
+    confirmPrompt([conflict(0, ["origin"])]);
+    expect(harness.handleFiles).toHaveBeenCalledOnce();
+    expect(harness.handleFiles.mock.calls[0][0]).toMatchObject([
+      { name: "second" },
+      { name: "third", overwrite: false, keepBoth: true },
+    ]);
+  });
+
   it("authorizes an explicit drag/drop Replace choice", async () => {
     const upload = file("file-0.txt");
     harness.scanFiles.mockResolvedValue([upload]);
@@ -209,7 +240,8 @@ describe("upload conflict resolution", () => {
       "late-file.txt",
       nonconflicting.file,
       false,
-      "text"
+      "text",
+      { expectedVersion: undefined, keepBoth: undefined }
     );
   });
 

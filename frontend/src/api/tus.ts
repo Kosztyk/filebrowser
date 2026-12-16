@@ -1,8 +1,9 @@
+export { FileMismatchError } from "@/utils/fileHash";
+import { fileHash, FileMismatchError } from "@/utils/fileHash";
 import * as tus from "tus-js-client";
-import { jwtDecode } from "jwt-decode";
 import { baseURL, tusEndpoint, tusSettings, origin } from "@/utils/constants";
 import { useAuthStore } from "@/stores/auth";
-import { renew } from "@/utils/auth";
+import { ensureFreshToken } from "@/utils/auth";
 import { fetchJSON, fetchURL, removePrefix, StatusError } from "@/api/utils";
 export class UploadProblem extends Error {
   constructor(
@@ -13,12 +14,14 @@ export class UploadProblem extends Error {
     super(message);
   }
 }
-type Progress = (event: {
+export type UploadProgress = {
   loaded: number;
   state?: string;
   info?: ServerUpload;
   id?: string;
-}) => void;
+  expiresAt?: string;
+};
+type Progress = (event: UploadProgress) => void;
 type Control = {
   upload: tus.Upload;
   stop: AbortController;
@@ -26,23 +29,6 @@ type Control = {
   progress: Progress;
 };
 const controls = new Map<string, Control>();
-let renewal: Promise<void> | null = null;
-async function credentials(force = false) {
-  const auth = useAuthStore();
-  let soon = false;
-  try {
-    soon =
-      jwtDecode<{ exp: number }>(auth.jwt).exp * 1000 - Date.now() < 300000;
-  } catch {
-    /* The server validates credentials. */
-  }
-  if ((soon || force) && !renewal)
-    renewal = renew(auth.jwt).finally(() => {
-      renewal = null;
-    });
-  if (renewal) await renewal;
-  return auth.jwt;
-}
 export function sessionID(value?: string | null) {
   if (!value) return;
   try {
@@ -50,6 +36,8 @@ export function sessionID(value?: string | null) {
       prefix = `${baseURL}/api/uploads/`;
     if (
       u.origin !== origin ||
+      u.username ||
+      u.password ||
       u.search ||
       u.hash ||
       !u.pathname.startsWith(prefix)
@@ -65,6 +53,8 @@ function trusted(value: string) {
   const u = new URL(value, origin);
   return (
     u.origin === origin &&
+    !u.username &&
+    !u.password &&
     (u.pathname.startsWith(`${baseURL}/api/tus/`) || Boolean(sessionID(value)))
   );
 }
@@ -88,13 +78,16 @@ export async function waitForPublication(
   signal?: AbortSignal
 ): Promise<ServerUpload> {
   for (;;) {
-    await credentials();
     const info = await fetchJSON<ServerUpload>(`/api/uploads/${id}`, {
       signal,
     });
     progress({ loaded: info.offset, state: info.status, info, id });
     if (info.status === "ready") return info;
-    if (["failed", "infected", "expired", "cancelled"].includes(info.status))
+    if (
+      ["failed", "infected", "rejected", "expired", "cancelled"].includes(
+        info.status
+      )
+    )
       throw new UploadProblem(
         info.message || info.scan.message || "Upload was not published",
         info.status === "cancelled" ? "cancelled" : "failed",
@@ -109,30 +102,34 @@ export async function upload(
   overwrite = false,
   report: Progress = () => {},
   key?: string,
-  resumeID?: string
+  resumeID?: string,
+  options: { expectedVersion?: FileVersion; keepBoth?: boolean } = {}
 ) {
   if (!tusSettings || !(content instanceof Blob))
     throw new Error("Resumable uploads require a file");
   filePath = removePrefix(filePath);
   const controlKey = key || filePath,
     auth = useAuthStore(),
+    owner = auth.user?.id,
     modified = content instanceof File ? String(content.lastModified) : "0",
     filename = content instanceof File ? content.name : "file";
   const fingerprint = JSON.stringify([
       "filebrowser-v2",
       origin,
       baseURL,
-      auth.user?.id,
+      owner,
       filePath,
       filename,
       content.size,
       modified,
       overwrite,
+      ...(options.keepBoth ? ["keep-both"] : []),
+      ...(options.expectedVersion ? [options.expectedVersion] : []),
     ]),
     stop = new AbortController();
   return new Promise<ServerUpload>((resolve, reject) => {
     const instance = new tus.Upload(content, {
-      endpoint: `${origin}${baseURL}${tusEndpoint}${filePath}?override=${overwrite}`,
+      endpoint: `${origin}${baseURL}${tusEndpoint}${filePath}?override=${overwrite}${options.keepBoth ? "&conflict=keep-both" : ""}`,
       uploadUrl: resumeID
         ? `${origin}${baseURL}/api/uploads/${resumeID}`
         : undefined,
@@ -151,7 +148,15 @@ export async function upload(
       onBeforeRequest: async (request) => {
         if (!trusted(request.getURL()))
           throw new Error("Refusing credentials outside this upload service");
-        request.setHeader("X-Auth", await credentials());
+        const token = await ensureFreshToken();
+        if (!token || owner === undefined || owner !== auth.user?.id)
+          throw new Error("Upload owner changed");
+        request.setHeader("X-Auth", token);
+        if (request.getMethod() === "POST" && options.expectedVersion)
+          request.setHeader(
+            "Upload-Expected-Version",
+            btoa(JSON.stringify(options.expectedVersion))
+          );
       },
       onAfterResponse: async (_request, response) => {
         const id =
@@ -159,17 +164,18 @@ export async function upload(
         if (id)
           report({
             loaded: Number(response.getHeader("Upload-Offset") || 0),
+            expiresAt: response.getHeader("Upload-Expires") || undefined,
             state: response.getHeader("Upload-State") || "uploading",
             id,
           });
         if (response.getHeader("X-Renew-Token") === "true")
-          await credentials(true);
+          await ensureFreshToken(true);
       },
       onShouldRetry: (error) => {
         const s = error.originalResponse?.getStatus() || 0;
         return s === 409
           ? error.originalRequest?.getMethod() === "PATCH"
-          : s === 0 || (s >= 500 && s !== 507);
+          : s === 0 || s === 429 || (s >= 500 && s !== 507);
       },
       onUploadUrlAvailable: () => {
         const id = sessionID(instance.url);
@@ -207,18 +213,82 @@ export async function upload(
       progress: report,
     });
     const start = async () => {
-      if (!resumeID) {
+      let id = resumeID,
+        saved: ServerUpload | undefined;
+      if (!id) {
         const previous = await instance.findPreviousUploads().catch(() => []),
           match = previous
             .filter((item) => sessionID(item.uploadUrl))
             .sort((a, b) => b.creationTime.localeCompare(a.creationTime))[0];
-        if (match) instance.resumeFromPreviousUpload(match);
+        if (match) {
+          const candidate = sessionID(match.uploadUrl);
+          try {
+            saved = await fetchJSON<ServerUpload>(`/api/uploads/${candidate}`, {
+              signal: stop.signal,
+            });
+          } catch (e) {
+            // An automatically saved URL may refer to a cleared transfer.
+            if (!(
+              e instanceof StatusError &&
+              (e.status === 404 || e.status === 410)
+            ))
+              throw e;
+          }
+          if (
+            saved &&
+            saved.id === candidate &&
+            saved.path === decodeURIComponent(filePath) &&
+            ["uploading", "paused"].includes(saved.status)
+          ) {
+            id = candidate;
+            instance.resumeFromPreviousUpload(match);
+          }
+        }
+      }
+      if (id) {
+        const info =
+          saved ??
+          (await fetchJSON<ServerUpload>(`/api/uploads/${id}`, {
+            signal: stop.signal,
+          }));
+        if (info.offset > content.size || info.length !== content.size)
+          throw new FileMismatchError(
+            "Selected file size differs from the saved upload."
+          );
+        if (info.offset > 0 && ["uploading", "paused"].includes(info.status)) {
+          if (!info.prefixSha256)
+            throw new FileMismatchError(
+              "The server could not verify the saved upload. Refresh or cancel it before starting again."
+            );
+          report({ loaded: info.offset, state: "verifying", id });
+          const digest = await fileHash(content, info.offset, stop.signal);
+          if (digest !== info.prefixSha256)
+            throw new FileMismatchError(
+              "The selected file differs from the already uploaded contents. Select the original file or cancel this transfer."
+            );
+        }
+        if (stop.signal.aborted) return;
+        if (info.status === "paused")
+          await fetchJSON(`/api/uploads/${id}/resume`, {
+            method: "POST",
+            signal: stop.signal,
+          });
+        if (!["uploading", "paused"].includes(info.status)) {
+          const result = await waitForPublication(id, report, stop.signal);
+          controls.delete(controlKey);
+          resolve(result);
+          return;
+        }
       }
       if (!stop.signal.aborted) instance.start();
     };
     start().catch((error) => {
       controls.delete(controlKey);
-      reject(error);
+      reject(
+        stop.signal.aborted
+          ? new UploadProblem("Upload paused", "paused")
+          : error
+      );
     });
   });
 }

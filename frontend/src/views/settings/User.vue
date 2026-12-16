@@ -99,6 +99,7 @@ const fetchData = async () => {
       user.value = {
         ...defaults,
         username: "",
+        quotaBytes: 0,
         password: "",
         rules: [],
         lockPassword: false,

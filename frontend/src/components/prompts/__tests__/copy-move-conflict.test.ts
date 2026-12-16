@@ -76,6 +76,21 @@ describe("copy and move conflict prompts", () => {
     );
   });
 
+  it.each(["copy", "move"] as const)(
+    "applies keep-both for %s without granting overwrite",
+    async (action) => {
+      const context = makeContext();
+      const component = action === "copy" ? CopyPrompt : MovePrompt;
+      await (component as any).methods[action].call(context, event);
+      await context.showHover.mock.calls[0][0].confirm(event, [
+        { ...conflict[0], checked: ["origin", "dest"] },
+      ]);
+      expect(api[action]).toHaveBeenCalledWith([
+        expect.objectContaining({ rename: true, overwrite: false }),
+      ]);
+    }
+  );
+
   it("waits for copy conflict detection before calling the copy API", async () => {
     const context = makeContext();
 

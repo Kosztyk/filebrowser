@@ -8,7 +8,26 @@ interface SettingsWork {
   reserveBytes: number;
   artifactBytes: number;
 }
+interface SettingsObjectStorage {
+  enabled: boolean;
+  endpoint: string;
+  bucket: string;
+  prefix: string;
+  region: string;
+  accessKeyEnv: string;
+  secretKeyEnv: string;
+  sessionTokenEnv: string;
+  caFile: string;
+  allowHTTP: boolean;
+  partMiB: number;
+  cacheBytes: number;
+  retiredDays: number;
+  leaseSeconds: number;
+  requestTimeout: string;
+}
 interface ISettings {
+  objectStorage: SettingsObjectStorage;
+  product: Record<string, number | boolean>;
   work: SettingsWork;
   signup: boolean;
   createUserDir: boolean;

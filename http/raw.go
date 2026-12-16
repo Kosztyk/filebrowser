@@ -1,64 +1,43 @@
 package fbhttp
 
 import (
-	"context"
-	"errors"
-	"log"
+	"fmt"
 	"net/http"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/filebrowser/filebrowser/v2/files"
 	"github.com/filebrowser/filebrowser/v2/fileutils"
-	"github.com/filebrowser/filebrowser/v2/users"
 	"github.com/mholt/archives"
 )
 
-func parseQueryFiles(r *http.Request, f *files.FileInfo, _ *users.User) ([]string, error) {
-	var fileSlice []string
-	names := strings.Split(r.URL.Query().Get("files"), ",")
-
-	if len(names) == 0 {
-		fileSlice = append(fileSlice, f.Path)
-	} else {
-		for _, name := range names {
-			name, err := url.QueryUnescape(strings.ReplaceAll(name, "+", "%2B"))
-			if err != nil {
-				return nil, err
-			}
-
-			name = slashClean(name)
-			fileSlice = append(fileSlice, filepath.Join(f.Path, name))
-		}
+func parseQueryFiles(r *http.Request, f *files.FileInfo, maxEntries int64) ([]string, error) {
+	raw := r.URL.Query().Get("files")
+	if raw == "" {
+		return []string{f.Path}, nil
 	}
-
-	return fileSlice, nil
+	if int64(strings.Count(raw, ",")+1) > maxEntries {
+		return nil, fmt.Errorf("archive source entry budget exceeded")
+	}
+	names := strings.Split(raw, ",")
+	for i, name := range names {
+		name, err := url.QueryUnescape(strings.ReplaceAll(name, "+", "%2B"))
+		if err != nil || name == "" {
+			return nil, fmt.Errorf("invalid file selector")
+		}
+		names[i] = filepath.Join(f.Path, slashClean(name))
+	}
+	return names, nil
 }
 
 func parseQueryAlgorithm(r *http.Request) (string, archives.Archival, error) {
-	switch r.URL.Query().Get("algo") {
-	case "zip", "true", "":
-		return ".zip", archives.Zip{}, nil
-	case "tar":
-		return ".tar", archives.Tar{}, nil
-	case "targz":
-		return ".tar.gz", archives.CompressedArchive{Compression: archives.Gz{}, Archival: archives.Tar{}}, nil
-	case "tarbz2":
-		return ".tar.bz2", archives.CompressedArchive{Compression: archives.Bz2{}, Archival: archives.Tar{}}, nil
-	case "tarxz":
-		return ".tar.xz", archives.CompressedArchive{Compression: archives.Xz{}, Archival: archives.Tar{}}, nil
-	case "tarlz4":
-		return ".tar.lz4", archives.CompressedArchive{Compression: archives.Lz4{}, Archival: archives.Tar{}}, nil
-	case "tarsz":
-		return ".tar.sz", archives.CompressedArchive{Compression: archives.Sz{}, Archival: archives.Tar{}}, nil
-	case "tarbr":
-		return ".tar.br", archives.CompressedArchive{Compression: archives.Brotli{}, Archival: archives.Tar{}}, nil
-	case "tarzst":
-		return ".tar.zst", archives.CompressedArchive{Compression: archives.Zstd{}, Archival: archives.Tar{}}, nil
-	default:
-		return "", nil, errors.New("format not implemented")
+	format := r.URL.Query().Get("algo")
+	if format == "true" {
+		format = "zip"
 	}
+	return archiveCreateFormat(format)
 }
 
 func setContentDisposition(w http.ResponseWriter, r *http.Request, file *files.FileInfo) {
@@ -74,7 +53,7 @@ func setContentDisposition(w http.ResponseWriter, r *http.Request, file *files.F
 
 var rawHandler = withUser(func(w http.ResponseWriter, r *http.Request, d *data) (int, error) {
 	if !d.user.Perm.Download {
-		return http.StatusAccepted, nil
+		return http.StatusForbidden, nil
 	}
 
 	file, err := files.NewFileInfo(&files.FileOptions{
@@ -89,11 +68,6 @@ var rawHandler = withUser(func(w http.ResponseWriter, r *http.Request, d *data) 
 		return errToStatus(err), err
 	}
 
-	if files.IsNamedPipe(file.Mode) {
-		setContentDisposition(w, r, file)
-		return 0, nil
-	}
-
 	if !file.IsDir {
 		return rawFileHandler(w, r, file)
 	}
@@ -101,31 +75,44 @@ var rawHandler = withUser(func(w http.ResponseWriter, r *http.Request, d *data) 
 	return rawDirHandler(w, r, d, file)
 })
 
-func getFiles(d *data, path, commonPath string) ([]archives.FileInfo, error) {
-	return collectArchiveFiles(context.Background(), d, []string{path}, commonPath)
+// Once bytes have been sent, an HTTP error body would become part of the
+// download. Abort the incomplete response so clients can detect the failure.
+type downloadStream struct {
+	http.ResponseWriter
+	started bool
+}
+
+func (w *downloadStream) Write(p []byte) (int, error) {
+	w.started = true
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *downloadStream) fail(err error) (int, error) {
+	if w.started {
+		panic(http.ErrAbortHandler)
+	}
+	for _, name := range []string{"Content-Type", "Content-Length", "Content-Disposition"} {
+		w.Header().Del(name)
+	}
+	return errToStatus(err), err
 }
 
 func rawDirHandler(w http.ResponseWriter, r *http.Request, d *data, file *files.FileInfo) (int, error) {
-	filenames, err := parseQueryFiles(r, file, d.user)
+	filenames, err := parseQueryFiles(r, file, d.settings.Work.Effective().ArchiveEntries)
 	if err != nil {
-		return http.StatusInternalServerError, err
+		return http.StatusBadRequest, err
 	}
-
 	extension, archiver, err := parseQueryAlgorithm(r)
 	if err != nil {
-		return http.StatusInternalServerError, err
+		return http.StatusBadRequest, err
 	}
 
+	ctx, cancel := archiveContext(r.Context(), d)
+	defer cancel()
 	commonDir := fileutils.CommonPrefix(filepath.Separator, filenames...)
-
-	var allFiles []archives.FileInfo
-	for _, fname := range filenames {
-		archiveFiles, err := getFiles(d, fname, commonDir)
-		if err != nil {
-			log.Printf("Failed to get files from %s: %v", fname, err)
-			continue
-		}
-		allFiles = append(allFiles, archiveFiles...)
+	allFiles, err := collectArchiveFiles(ctx, d, filenames, commonDir)
+	if err != nil {
+		return errToStatus(err), err
 	}
 
 	name := filepath.Base(commonDir)
@@ -146,24 +133,50 @@ func rawDirHandler(w http.ResponseWriter, r *http.Request, d *data, file *files.
 	name += extension
 	w.Header().Set("Content-Disposition", "attachment; filename*=utf-8''"+url.PathEscape(name))
 
-	if err := archiver.Archive(r.Context(), w, allFiles); err != nil {
-		return http.StatusInternalServerError, err
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Cache-Control", "private, no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if r.Method == http.MethodHead {
+		return 0, nil
+	}
+	stream := &downloadStream{ResponseWriter: w}
+	if err := writeArchive(ctx, archiver, stream, allFiles); err != nil {
+		return stream.fail(err)
 	}
 
 	return 0, nil
 }
 
 func rawFileHandler(w http.ResponseWriter, r *http.Request, file *files.FileInfo) (int, error) {
+	// Refuse named pipes and devices before opening them, including through
+	// links in public shares. Recheck the opened descriptor below.
+	if !file.Mode.IsRegular() {
+		info, err := file.Fs.Stat(file.Path)
+		if err != nil {
+			return errToStatus(err), err
+		}
+		if !info.Mode().IsRegular() {
+			return http.StatusForbidden, os.ErrPermission
+		}
+	}
 	fd, err := file.Fs.Open(file.Path)
 	if err != nil {
-		return http.StatusInternalServerError, err
+		return errToStatus(err), err
 	}
 	defer fd.Close()
 
+	i, err := fd.Stat()
+	if err != nil {
+		return errToStatus(err), err
+	}
+	if !i.Mode().IsRegular() {
+		return http.StatusForbidden, os.ErrPermission
+	}
+	w.Header().Set("ETag", fmt.Sprintf("\"%s\"", credentialHash(fmt.Sprintf("%s:%d:%d", files.StableIdentity(i), i.Size(), i.ModTime().UnixNano()))))
 	setContentDisposition(w, r, file)
 	w.Header().Add("Content-Security-Policy", `script-src 'none';`)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Cache-Control", "private")
-	http.ServeContent(w, r, file.Name, file.ModTime, fd)
+	w.Header().Set("Cache-Control", "private, no-cache")
+	http.ServeContent(w, r, file.Name, i.ModTime(), fd)
 	return 0, nil
 }

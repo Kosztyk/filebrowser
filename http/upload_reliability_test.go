@@ -164,7 +164,7 @@ func TestUploadOwnershipCancellationAndExpiration(t *testing.T) {
 	expectContent(t, scope, "file", "old")
 	d.user.Perm.Create = true
 	i = startUpload(t, m, d, "/file", 3, true)
-	if _, e := writeFile(d.user.Fs, "/file", strings.NewReader("bad"), 0644, 0755); !errors.Is(e, files.ErrWriteConflict) {
+	if _, e := files.AtomicWrite(d.user.Fs, "/file", strings.NewReader("bad"), 0644, 0755); !errors.Is(e, files.ErrWriteConflict) {
 		t.Fatal("save bypasses reservation", e)
 	}
 	entry, _ := m.entry(i.ID)

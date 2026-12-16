@@ -31,6 +31,8 @@ type Settings struct {
 	LogoutPage            string              `json:"logoutPage"`
 	Branding              Branding            `json:"branding"`
 	Work                  Work                `json:"work"`
+	Product               Product             `json:"product"`
+	ObjectStorage         ObjectStorage       `json:"objectStorage"`
 	Tus                   Tus                 `json:"tus"`
 	Collabora             Collabora           `json:"collabora"`
 	ConvertX              ConvertX            `json:"convertx"`

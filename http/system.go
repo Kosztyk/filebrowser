@@ -3,21 +3,27 @@ package fbhttp
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"net/http"
+	"net/url"
+	"os"
+	"regexp"
+	"runtime"
+	"runtime/debug"
+	"slices"
+	"strings"
+	"time"
+
 	"github.com/filebrowser/filebrowser/v2/version"
 	"github.com/gorilla/mux"
 	bolt "go.etcd.io/bbolt"
-	"io"
-	"net/http"
-	"runtime"
-	"runtime/debug"
-	"strings"
-	"time"
 )
 
 var systemHandler = withUser(func(w http.ResponseWriter, r *http.Request, d *data) (int, error) {
-	info := map[string]any{"version": version.Version, "build": version.CommitSHA, "sourceChecksum": version.SourceSHA, "go": runtime.Version(), "os": runtime.GOOS, "arch": runtime.GOARCH, "features": []string{"persistent jobs", "resumable uploads", "prepared downloads", "office locks", "previous versions", "paged listings", "revocable sessions"}}
+	info := map[string]any{"version": version.Version, "build": version.CommitSHA, "sourceChecksum": version.SourceSHA, "go": runtime.Version(), "os": runtime.GOOS, "arch": runtime.GOARCH, "features": []string{"persistent jobs", "resumable uploads", "prepared downloads", "office locks", "previous versions", "paged listings", "revocable sessions", "transfer center", "recycle bin", "recursive catalog", "favorites and recents", "scan quarantine", "upload-only inboxes", "scoped API tokens", "storage quotas", "integration compatibility", "optional S3 multipart storage"}}
 	if d.user.Perm.Admin {
 		info["limits"] = d.settings.Work.Effective()
+		info["productPolicy"] = policyConfig(d)
 		info["integrations"] = map[string]bool{"convertx": d.settings.ConvertX.Enabled, "erugo": d.settings.Erugo.Enabled, "clamav": d.settings.ClamAV.Enabled, "collabora": d.collaboraConfig().Enabled}
 		if b, ok := debug.ReadBuildInfo(); ok {
 			deps := map[string]string{}
@@ -37,7 +43,6 @@ type integrationDiagnostic struct {
 	Message      string         `json:"message"`
 	Version      string         `json:"version"`
 	Capabilities map[string]any `json:"capabilities"`
-	Config       string         `json:"-"`
 }
 type storedDiagnostic struct {
 	integrationDiagnostic
@@ -45,12 +50,157 @@ type storedDiagnostic struct {
 }
 
 func redactDiagnostic(s string, d *data) string {
-	for _, secret := range []string{d.settings.ConvertX.APIKey, d.settings.Erugo.APIKey, d.collaboraConfig().WOPISecret} {
+	cfg := d.collaboraConfig()
+	// URL errors may contain the full request, including query credentials.
+	secrets := []string{d.settings.ConvertX.APIKey, d.settings.Erugo.APIKey, cfg.WOPISecret}
+	for _, raw := range []string{d.settings.ConvertX.URL, d.settings.Erugo.URL, d.settings.Erugo.ShareEndpoint, d.settings.Erugo.ReverseShareEndpoint, d.settings.ClamAV.URL, cfg.URL, cfg.PublicURL, cfg.InternalURL} {
+		if !strings.ContainsAny(raw, "@?") {
+			continue
+		}
+		if u, err := url.Parse(raw); err == nil {
+			if password, ok := u.User.Password(); ok {
+				secrets = append(secrets, password, url.PathEscape(password))
+			}
+			if u.RawQuery != "" {
+				secrets = append(secrets, u.RawQuery)
+				for _, values := range u.Query() {
+					for _, value := range values {
+						secrets = append(secrets, value, url.QueryEscape(value))
+					}
+				}
+			}
+		}
+	}
+	for _, secret := range secrets {
+		secret = strings.TrimSpace(secret)
 		if secret != "" {
 			s = strings.ReplaceAll(s, secret, "[redacted]")
 		}
 	}
 	return safeJobMessage(s)
+}
+
+// A changed probe or configuration invalidates only this service's result.
+// Never show the previous host's version or capabilities for a new endpoint.
+func diagnosticConfig(d *data, name string) string {
+	var cfg any
+	switch name {
+	case "erugo":
+		cfg = d.settings.Erugo
+	case "clamav":
+		cfg = d.settings.ClamAV
+	case "collabora":
+		cfg = d.collaboraConfig()
+	case "convertx":
+		cfg = d.settings.ConvertX
+	}
+	raw, _ := json.Marshal(cfg)
+	return credentialHash("probe-v3:" + name + ":" + string(raw))
+}
+
+func savedDiagnostic(d *data, name string) (integrationDiagnostic, error) {
+	var saved storedDiagnostic
+	e := d.features.m.journal.View(func(tx *bolt.Tx) error {
+		return getJSON(tx, "diagnostics-v1", name, &saved)
+	})
+	diag := integrationDiagnostic{Integration: name, Status: "unchecked", Version: "not advertised", Capabilities: map[string]any{}}
+	switch {
+	case os.IsNotExist(e):
+		diag.Message = "No diagnostic has been run."
+	case e != nil:
+		return diag, e
+	case saved.Config != diagnosticConfig(d, name):
+		diag.Status = "stale"
+		diag.Checked = saved.Checked
+		diag.Message = "The configuration or API check changed. Test the saved connection again."
+	default:
+		diag = saved.integrationDiagnostic
+		if diag.Capabilities == nil {
+			diag.Capabilities = map[string]any{}
+		}
+	}
+	return diag, nil
+}
+
+// Only the service's own version field or product-specific header is evidence.
+// Proxy Server headers and XML protocol versions do not identify a service build.
+var versionLabel = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._+~-]{0,63}$`)
+
+func (diag *integrationDiagnostic) captureVersion(header string, body []byte) {
+	if diag == nil {
+		return
+	}
+	var info struct {
+		Version string `json:"version"`
+	}
+	if len(body) > 0 && json.Unmarshal(body, &info) != nil {
+		info.Version = ""
+	}
+	for _, label := range []string{header, info.Version} {
+		if v := strings.TrimSpace(label); versionLabel.MatchString(v) {
+			diag.Version = v
+			return
+		}
+	}
+}
+
+func runDiagnostic(ctx context.Context, d *data, diag *integrationDiagnostic) error {
+	caps := diag.Capabilities
+	switch diag.Integration {
+	case "convertx":
+		if err := probeConvertX(ctx, d.settings.ConvertX, diag); err != nil {
+			return err
+		}
+		targets, err := fetchConvertXTargets(ctx, d.settings.ConvertX, "txt")
+		if err != nil {
+			return err
+		}
+		caps["textConversionTargets"] = len(targets.Targets)
+		caps["schemaChecked"] = "health JSON and conversion targets for txt"
+		caps["upstreamResume"] = "poll persisted job ID"
+		caps["duplicateSubmission"] = "ambiguous outcomes require review"
+		diag.Message = "Health and conversion target discovery responded. No conversion was submitted."
+	case "erugo":
+		if err := probeErugo(ctx, d.settings.Erugo, diag); err != nil {
+			return err
+		}
+		caps["streaming"] = true
+		caps["folderPackaging"] = "persistent local archive"
+		caps["byteResume"] = false
+		caps["automaticRetryAfterSubmission"] = false
+		diag.Message = "Health, share and reverse-share routes responded to validation requests without a file or recipient."
+	case "clamav":
+		if err := probeClamAV(ctx, d.settings.ClamAV, diag); err != nil {
+			return err
+		}
+		caps["automaticScanMaxBytes"] = d.settings.ClamAV.AutomaticMaxBytes
+		caps["strictCleanResponse"] = true
+		diag.Message = "The scanner accepted a small text sample and returned an explicit clean verdict."
+	case "collabora":
+		discovery, err := fetchCollaboraDiscovery(ctx, d.collaboraConfig().URL)
+		if err != nil {
+			return err
+		}
+		diag.captureVersion(discovery.serverVersion, nil)
+		extensions := []string{}
+		for _, app := range discovery.Apps {
+			for _, action := range app.Actions {
+				ext := strings.ToLower(action.Ext)
+				if _, supported := collaboraOfficeExtensions[ext]; supported && action.URLSrc != "" && (strings.EqualFold(action.Name, "view") || strings.EqualFold(action.Name, "edit")) {
+					extensions = append(extensions, ext)
+				}
+			}
+		}
+		if len(extensions) == 0 {
+			return errors.New("Collabora discovery returned no supported view or edit actions")
+		}
+		slices.Sort(extensions)
+		caps["extensions"] = slices.Compact(extensions)
+		caps["persistentLocks"] = true
+		caps["previousContents"] = true
+		diag.Message = "Discovery lists supported document actions. Open and save a sample document to check the WOPI callback."
+	}
+	return nil
 }
 
 var diagnosticsHandler = withAdmin(func(w http.ResponseWriter, r *http.Request, d *data) (int, error) {
@@ -61,94 +211,25 @@ var diagnosticsHandler = withAdmin(func(w http.ResponseWriter, r *http.Request, 
 	if name != "convertx" && name != "erugo" && name != "collabora" && name != "clamav" {
 		return http.StatusNotFound, nil
 	}
-	cfg, _ := json.Marshal([]any{d.settings.ConvertX, d.settings.Erugo, d.settings.ClamAV, d.collaboraConfig()})
-	fingerprint := credentialHash(string(cfg))
-	diag := integrationDiagnostic{Integration: name, Checked: time.Now(), Status: "ok", Version: "not advertised", Config: fingerprint, Capabilities: map[string]any{}}
 	if r.Method == http.MethodGet {
-		found := false
-		e := d.features.m.journal.View(func(tx *bolt.Tx) error {
-			v := tx.Bucket([]byte("diagnostics-v1")).Get([]byte(name))
-			if v == nil {
-				return nil
-			}
-			var saved storedDiagnostic
-			if e := json.Unmarshal(v, &saved); e != nil {
-				return e
-			}
-			diag = saved.integrationDiagnostic
-			if saved.Config != fingerprint {
-				diag.Status = "stale"
-				diag.Message = "Configuration changed; run the connection test again"
-			}
-			found = true
-			return nil
-		})
-		if e != nil {
-			return http.StatusInternalServerError, e
-		}
-		if !found {
-			diag.Status = "unchecked"
-			diag.Message = "No diagnostic has been run"
-			diag.Checked = time.Time{}
+		diag, err := savedDiagnostic(d, name)
+		if err != nil {
+			return http.StatusInternalServerError, err
 		}
 		return renderJSON(w, r, diag)
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
-	var e error
-	switch name {
-	case "convertx":
-		e = testConvertXConnection(ctx, d.settings.ConvertX)
-		diag.Capabilities = map[string]any{"contract": "File Browser conversion API", "targets": "/api/conversions", "jobs": "/api/jobs/{id}", "upstreamResume": "poll persisted job ID", "duplicateSubmission": "ambiguous outcomes require review", "schemaChecked": "health JSON and conversion targets", "byteResume": "not advertised by the integration API"}
-		if e == nil {
-			_, e = fetchConvertXTargets(ctx, d.settings.ConvertX, "txt")
-		}
-		if e == nil {
-			base, _ := normalizeConvertXURL(d.settings.ConvertX.URL)
-			req, _ := http.NewRequestWithContext(ctx, "GET", base+"/api/health", nil)
-			addConvertXAuth(req, d.settings.ConvertX.APIKey)
-			res, err := convertClient(d.settings.ConvertX, 30*time.Second).Do(req)
-			if err == nil {
-				defer res.Body.Close()
-				var payload map[string]any
-				if json.NewDecoder(io.LimitReader(res.Body, 1<<20)).Decode(&payload) == nil {
-					if v, ok := payload["version"].(string); ok {
-						diag.Version = v
-					}
-				}
-			}
-		}
-	case "erugo":
-		e = testErugoConnection(ctx, d.settings.Erugo)
-		diag.Capabilities = map[string]any{"contract": "configured Erugo File Browser endpoints", "streaming": true, "folderPackaging": "persistent local artifact", "byteResume": false, "automaticRetryAfterSubmission": false}
-	case "clamav":
-		e = testClamAVConnection(ctx, d.settings.ClamAV)
-		diag.Capabilities = map[string]any{"contract": "HTTP multipart scanner", "automaticScanMaxBytes": d.settings.ClamAV.AutomaticMaxBytes, "strictCleanResponse": true}
-	case "collabora":
-		var discovery *collaboraDiscovery
-		discovery, e = fetchCollaboraDiscovery(ctx, d.collaboraConfig().URL)
-		extensions := []string{}
-		if e == nil {
-			for _, app := range discovery.Apps {
-				for _, action := range app.Actions {
-					extensions = append(extensions, action.Ext)
-				}
-			}
-		}
-		diag.Capabilities = map[string]any{"contract": "WOPI discovery XML", "extensions": extensions, "persistentLocks": true, "previousContents": true}
-	}
-	if e != nil {
+	diag := integrationDiagnostic{Integration: name, Checked: time.Now().UTC(), Status: "ok", Version: "not advertised", Capabilities: map[string]any{}}
+	if err := runDiagnostic(ctx, d, &diag); err != nil {
 		diag.Status = "error"
-		diag.Message = redactDiagnostic(e.Error(), d)
-	} else {
-		diag.Message = "Connection and advertised API contract checked. End-to-end operation should be tested with a disposable file."
+		diag.Message = redactDiagnostic(err.Error(), d)
 	}
-	e = d.features.m.journal.Update(func(tx *bolt.Tx) error {
-		v, e := json.Marshal(storedDiagnostic{diag, fingerprint})
-		if e != nil {
-			return e
-		}
-		return tx.Bucket([]byte("diagnostics-v1")).Put([]byte(name), v)
+	if redactDiagnostic(diag.Version, d) != diag.Version {
+		diag.Version = "not advertised"
+	}
+	e := d.features.m.journal.Update(func(tx *bolt.Tx) error {
+		return putJSON(tx, "diagnostics-v1", name, storedDiagnostic{diag, diagnosticConfig(d, name)})
 	})
 	if e != nil {
 		return http.StatusInternalServerError, e

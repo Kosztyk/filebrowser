@@ -1,0 +1,59 @@
+# Run docker compose up -d in this directory. No .env file or override required.
+name: filebrowser
+
+services:
+  filebrowser:
+    container_name: filebrowser
+    image: ${FILEBROWSER_IMAGE:-filebrowser-custom:4.0.2}
+    pull_policy: build
+    build:
+      context: .
+      dockerfile: ${FILEBROWSER_DOCKERFILE:-Dockerfile.source}
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 1m
+    networks:
+      - filebrowser
+    ports:
+      - "${FILEBROWSER_PORT:-8000}:80"
+    volumes:
+      - filebrowser:/srv
+      - database:/database
+      - config:/config
+
+  # Compatibility with the existing two-service project. File Browser 4.0.2
+  # keeps its upload journal in /database and can start independently.
+  redis:
+    container_name: redis
+    image: redis:8.10.3-alpine@sha256:21090af93f8324db2f0f0f4f38a7c60369d47d917e000c3423d89d2ae2883537
+    restart: unless-stopped
+    user: redis
+    networks:
+      - filebrowser
+    environment:
+      REDIS_PASSWORD: "${FB_REDIS_PASSWORD:-}"
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        umask 077
+        if [ -z "$$REDIS_PASSWORD" ]; then
+          REDIS_PASSWORD=$$(od -An -N32 -tx1 /dev/urandom | tr -d '[:space:]')
+          [ "$${#REDIS_PASSWORD}" = 64 ] || exit 1
+        fi
+        password_hash=$$(printf '%s' "$$REDIS_PASSWORD" | sha256sum | cut -d ' ' -f 1)
+        [ "$${#password_hash}" = 64 ] || exit 1
+        printf 'user default on #%s ~* &* +@all\n' "$$password_hash" > /tmp/filebrowser-users.acl
+        unset REDIS_PASSWORD password_hash
+        exec redis-server --aclfile /tmp/filebrowser-users.acl
+
+networks:
+  filebrowser:
+
+volumes:
+  filebrowser:
+    name: ${FILEBROWSER_DATA_VOLUME:-filebrowser_filebrowser}
+  database:
+    name: ${FILEBROWSER_DB_VOLUME:-filebrowser_database}
+  config:
+    name: ${FILEBROWSER_CONFIG_VOLUME:-filebrowser_config}

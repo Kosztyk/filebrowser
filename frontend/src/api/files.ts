@@ -1,9 +1,15 @@
 import { waitForJob } from "./jobs";
-import { useAuthStore } from "@/stores/auth";
+import { ensureFreshToken } from "@/utils/auth";
 import { useLayoutStore } from "@/stores/layout";
 import { baseURL } from "@/utils/constants";
 import { upload as postTus, useTus } from "./tus";
-import { createURL, fetchURL, removePrefix, StatusError } from "./utils";
+import {
+  createURL,
+  downloadURL,
+  fetchURL,
+  removePrefix,
+  StatusError,
+} from "./utils";
 import { isEncodableResponse, makeRawResource } from "@/utils/encodings";
 
 export interface ConvertXTargetsResponse {
@@ -222,35 +228,27 @@ async function resourceAction(url: string, method: ApiMethod, content?: any) {
 }
 
 export async function remove(url: string) {
-  return resourceAction(url, "DELETE");
+  const res = await fetchURL(`/api/resources${removePrefix(url)}`, {
+    method: "DELETE",
+    headers: { Prefer: "respond-async" },
+  });
+  if (res.status === 202) {
+    const job = await res.json();
+    await waitForJob(job.id);
+  }
+  return res;
 }
 
 export async function put(url: string, content = "") {
   return resourceAction(url, "PUT", content);
 }
 
-export function download(format: any, ...files: string[]) {
-  let url = `${baseURL}/api/raw`;
-
-  if (files.length === 1) {
-    url += removePrefix(files[0]) + "?";
-  } else {
-    let arg = "";
-
-    for (const file of files) {
-      arg += removePrefix(file) + ",";
-    }
-
-    arg = arg.substring(0, arg.length - 1);
-    arg = encodeURIComponent(arg);
-    url += `/?files=${arg}&`;
-  }
-
-  if (format) {
-    url += `algo=${format}&`;
-  }
-
-  window.open(url);
+export function download(format: DownloadFormat, ...files: string[]) {
+  window.open(
+    downloadURL("/api/raw", files.map(removePrefix), format),
+    "_blank",
+    "noopener,noreferrer"
+  );
 }
 
 export async function post(
@@ -259,7 +257,8 @@ export async function post(
   overwrite = false,
   onupload: any = () => {},
   controlKey?: string,
-  resumeID?: string
+  resumeID?: string,
+  options: { expectedVersion?: FileVersion; keepBoth?: boolean } = {}
 ) {
   // Use the pre-existing API if:
   const useResourcesApi =
@@ -271,15 +270,16 @@ export async function post(
     // Tus is disabled / not applicable
     !(await useTus(content));
   return useResourcesApi
-    ? postResources(url, content, overwrite, onupload)
-    : postTus(url, content, overwrite, onupload, controlKey, resumeID);
+    ? postResources(url, content, overwrite, onupload, options)
+    : postTus(url, content, overwrite, onupload, controlKey, resumeID, options);
 }
 
 async function postResources(
   url: string,
   content: ApiContent = "",
   overwrite = false,
-  onupload: any
+  onupload: any,
+  options: { expectedVersion?: FileVersion; keepBoth?: boolean } = {}
 ) {
   url = removePrefix(url);
 
@@ -291,15 +291,20 @@ async function postResources(
     bufferContent = await new Response(content).arrayBuffer();
   }
 
-  const authStore = useAuthStore();
+  const token = await ensureFreshToken();
   return new Promise((resolve, reject) => {
     const request = new XMLHttpRequest();
     request.open(
       "POST",
-      `${baseURL}/api/resources${url}?override=${overwrite}`,
+      `${baseURL}/api/resources${url}?override=${overwrite}${options.keepBoth ? "&conflict=keep-both" : ""}`,
       true
     );
-    request.setRequestHeader("X-Auth", authStore.jwt);
+    request.setRequestHeader("X-Auth", token);
+    if (options.expectedVersion)
+      request.setRequestHeader(
+        "X-Expected-Version",
+        btoa(JSON.stringify(options.expectedVersion))
+      );
 
     if (typeof onupload === "function") {
       request.upload.onprogress = onupload;
@@ -368,7 +373,7 @@ export function getDownloadURL(file: ResourceItem, inline: any) {
   if (file.archivePath && file.archiveInnerPath) {
     params.inner = file.archiveInnerPath;
     return createURL(
-      "api/archive/raw" + removePrefix(file.archivePath),
+      "api/archive/raw" + decodeURIComponent(removePrefix(file.archivePath)),
       params
     );
   }

@@ -98,7 +98,9 @@
       "failed": "Failed",
       "infected": "Blocked: infected",
       "cancelled": "Cancelled",
-      "expired": "Expired"
+      "expired": "Expired",
+      "verifying": "Checking selected file",
+      "rejected": "Rejected"
     },
     "scan": {
       "pending": "Scan pending",
@@ -462,5 +464,9 @@
     "minutes": "Minutes",
     "seconds": "Seconds",
     "unit": "Time Unit"
+  },
+  "workspace": {
+    "title": "Workspace",
+    "request": "File request"
   }
 }

@@ -142,7 +142,7 @@ const executeEditorCommand = (name: string) => {
   }
   if (name == "copy" || name == "cut") {
     const selectedText = editor.value?.getCopyText();
-    copy({ text: selectedText });
+    if (selectedText) void copy({ text: selectedText }).catch($showError);
   }
   editor.value?.execCommand(name);
 };

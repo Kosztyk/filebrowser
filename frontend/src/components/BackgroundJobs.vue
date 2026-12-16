@@ -46,7 +46,11 @@
         :href="artifactURL(j.id)"
         >Download {{ j.result?.name }}</a
       ><a
-        v-if="j.kind === 'erugo' && j.state === 'succeeded' && j.result?.url"
+        v-if="
+          j.kind === 'erugo' &&
+          j.state === 'succeeded' &&
+          isWebLink(j.result?.url)
+        "
         :href="j.result.url"
         target="_blank"
         rel="noopener noreferrer"
@@ -56,6 +60,7 @@
   </details>
 </template>
 <script setup lang="ts">
+import { isWebLink } from "@/utils/url";
 import { computed, onMounted, onBeforeUnmount, ref, watch } from "vue";
 import { useAuthStore } from "@/stores/auth";
 import {

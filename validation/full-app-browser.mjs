@@ -48,7 +48,18 @@ async function job(id) {
   throw new Error("job timeout");
 }
 try {
-  await page.goto(base + "/login");
+  const login = await page.goto(base + "/login");
+  const headers = login.headers();
+  assert.equal(headers["referrer-policy"],"no-referrer");
+  assert.equal(headers["x-content-type-options"],"nosniff");
+  const policy=headers["content-security-policy"];
+  const nonce = policy.match(/'nonce-([A-Za-z0-9]+)'/)[1];
+  assert.ok(policy.includes("frame-ancestors 'self'"));
+  assert.equal(await page.evaluate(()=> "ClamAVSettings" in window.FileBrowser),false);
+  assert.ok(await page.evaluate((n)=>Array.from(document.scripts).some(s=>s.nonce===n),nonce));
+  const other=await page.request.get(base+"/login");
+  assert.ok(!other.headers()["content-security-policy"].includes(nonce));
+  console.log("PASS page headers, unique nonce and minimized bootstrap");
   await page.locator("input[type=text]").first().fill(username);
   await page.locator("input[type=password]").fill(password);
   await page.locator("input[type=submit],button[type=submit]").first().click();
@@ -239,7 +250,7 @@ try {
   await expect(
     page.getByRole("heading", { name: "About / System", exact: true }),
   ).toBeVisible();
-  await expect(page.locator("dl").first()).toContainText("3.3.1");
+  await expect(page.locator("dl").first()).toContainText(process.env.FILEBROWSER_EXPECTED_VERSION || "4.0.2");
   if (process.env.FILEBROWSER_EXPECTED_SOURCE_SHA) await expect(page.locator("dl").first()).toContainText(process.env.FILEBROWSER_EXPECTED_SOURCE_SHA);
   await expect(
     page.getByRole("button", { name: "Revoke", exact: true }).first(),

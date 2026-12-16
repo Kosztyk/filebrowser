@@ -12,11 +12,11 @@ type erugoWork struct {
 	Path string
 	Body share.CreateBody
 }
-type erugoContextKey struct{}
 type erugoJobContext struct {
 	f        *featureRuntime
 	j        *Job
-	prepared string
+	prepared artifact
+	work     downloadWork
 	bytes    int64
 	last     time.Time
 }
@@ -29,7 +29,7 @@ func (f *featureRuntime) erugo(ctx context.Context, j *Job, d *data) (any, error
 	if e := json.Unmarshal(j.Payload, &p); e != nil {
 		return nil, e
 	}
-	if !d.Check(p.Path) {
+	if p.Body.Password != "" || !d.Check(p.Path) {
 		return nil, os.ErrPermission
 	}
 	info, e := d.user.Fs.Stat(p.Path)
@@ -38,13 +38,26 @@ func (f *featureRuntime) erugo(ctx context.Context, j *Job, d *data) (any, error
 	}
 	state := &erugoJobContext{f: f, j: j}
 	if info.IsDir() {
-		if _, e = f.buildArtifact(ctx, j, d, downloadWork{Items: []string{p.Path}, Name: info.Name() + ".zip"}); e != nil {
+		state.work = downloadWork{Items: []string{p.Path}, Name: info.Name() + ".zip"}
+		if state.prepared, e = f.buildArtifact(ctx, j, d, state.work); e != nil {
 			return nil, e
 		}
-		state.prepared = f.artifactPath(j.ID)
+		// The package is private to this operation and cannot be downloaded.
+		defer func() {
+			f.artifacts.Lock()
+			defer f.artifacts.Unlock()
+			path := f.artifactPath(j.ID)
+			if os.Remove(path) == nil {
+				f.invalidateQuota()
+			}
+			_ = os.Remove(path + ".json")
+		}()
+		d, e = f.jobData(*j)
+		if e != nil || !d.user.Perm.Share || !d.user.Perm.Download || !d.settings.Erugo.Enabled {
+			return nil, os.ErrPermission
+		}
 	}
-	ctx = context.WithValue(ctx, erugoContextKey{}, state)
-	return createErugoShare(ctx, d, p.Path, p.Body)
+	return createErugoShare(ctx, d, p.Path, p.Body, state)
 }
 
 type erugoProgressReader struct {

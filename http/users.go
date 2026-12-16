@@ -10,17 +10,26 @@ import (
 	"strings"
 
 	"github.com/gorilla/mux"
-	"golang.org/x/text/cases"
-	"golang.org/x/text/language"
 
 	"github.com/filebrowser/filebrowser/v2/auth"
 	fberrors "github.com/filebrowser/filebrowser/v2/errors"
 	"github.com/filebrowser/filebrowser/v2/users"
 )
 
-var (
-	NonModifiableFieldsForNonAdmin = []string{"Username", "Scope", "LockPassword", "Perm", "Commands", "Rules"}
-)
+// Allow only known storage fields. Validate the entire list before calling
+// Update, which writes fields individually. New model fields are private
+// until explicitly classified here.
+var profileFields = map[string]string{
+	"locale": "Locale", "viewmode": "ViewMode", "singleclick": "SingleClick",
+	"redirectaftercopymove": "RedirectAfterCopyMove", "sorting": "Sorting",
+	"hidedotfiles": "HideDotfiles", "dateformat": "DateFormat",
+	"aceeditortheme": "AceEditorTheme",
+}
+
+var adminUserFields = map[string]string{
+	"username": "Username", "scope": "Scope", "lockpassword": "LockPassword",
+	"perm": "Perm", "commands": "Commands", "rules": "Rules", "quotabytes": "QuotaBytes",
+}
 
 type modifyUserRequest struct {
 	modifyRequest
@@ -36,18 +45,18 @@ func getUserID(r *http.Request) (uint, error) {
 	return uint(i), err
 }
 
-func getUser(_ http.ResponseWriter, r *http.Request) (*modifyUserRequest, error) {
+func getUser(w http.ResponseWriter, r *http.Request) (*modifyUserRequest, error) {
 	if r.Body == nil {
 		return nil, fberrors.ErrEmptyRequest
 	}
 
 	req := &modifyUserRequest{}
-	err := json.NewDecoder(r.Body).Decode(req)
+	err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxAuthBodySize)).Decode(req)
 	if err != nil {
 		return nil, err
 	}
 
-	if req.What != "user" {
+	if req.What != "user" || req.Data == nil {
 		return nil, fberrors.ErrInvalidDataType
 	}
 
@@ -104,7 +113,7 @@ var userGetHandler = withSelfOrAdmin(func(w http.ResponseWriter, r *http.Request
 	return renderJSON(w, r, u)
 })
 
-var userDeleteHandler = withSelfOrAdmin(func(_ http.ResponseWriter, r *http.Request, d *data) (int, error) {
+var userDeleteHandler = withSelfOrAdmin(func(w http.ResponseWriter, r *http.Request, d *data) (int, error) {
 	if r.Body == nil {
 		return http.StatusBadRequest, fberrors.ErrEmptyRequest
 	}
@@ -113,7 +122,7 @@ var userDeleteHandler = withSelfOrAdmin(func(_ http.ResponseWriter, r *http.Requ
 		CurrentPassword string `json:"current_password"`
 	}
 
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxAuthBodySize)).Decode(&body); err != nil {
 		return http.StatusBadRequest, err
 	}
 
@@ -143,7 +152,7 @@ var userPostHandler = withAdmin(func(w http.ResponseWriter, r *http.Request, d *
 		}
 	}
 
-	if len(req.Which) != 0 {
+	if len(req.Which) != 0 || req.Data.ID != 0 {
 		return http.StatusBadRequest, nil
 	}
 
@@ -183,80 +192,62 @@ var userPutHandler = withSelfOrAdmin(func(w http.ResponseWriter, r *http.Request
 		return http.StatusBadRequest, err
 	}
 
-	if d.settings.AuthMethod == auth.MethodJSONAuth {
-		var sensibleFields = map[string]struct{}{
-			"all":          {},
-			"username":     {},
-			"password":     {},
-			"scope":        {},
-			"lockPassword": {},
-			"commands":     {},
-			"perm":         {},
-		}
-
-		for _, field := range req.Which {
-			if _, ok := sensibleFields[strings.ToLower(field)]; ok {
-				if !users.CheckPwd(req.CurrentPassword, d.user.Password) {
-					return http.StatusBadRequest, fberrors.ErrCurrentPasswordIncorrect
-				}
-				break
-			}
-		}
-	}
-
 	if req.Data.ID != d.raw.(uint) {
 		return http.StatusBadRequest, nil
 	}
 
-	for _, field := range req.Which {
-		if strings.ToLower(field) == "perm" || strings.ToLower(field) == "all" {
-			if req.Data.Perm.Share && !req.Data.Perm.Download {
-				return http.StatusBadRequest, fberrors.ErrShareRequiresDownload
-			}
-		}
-	}
-
-	if len(req.Which) == 0 || (len(req.Which) == 1 && req.Which[0] == "all") {
+	all := len(req.Which) == 0 || (len(req.Which) == 1 && strings.EqualFold(req.Which[0], "all"))
+	if all {
 		if !d.user.Perm.Admin {
 			return http.StatusForbidden, nil
 		}
-
-		if req.Data.Password != "" {
-			req.Data.Password, err = users.ValidateAndHashPwd(req.Data.Password, d.settings.MinimumPasswordLength)
-			if err != nil {
-				return http.StatusBadRequest, err
+		req.Which = nil
+	}
+	sensitive := all
+	selected := make(map[string]bool, len(req.Which))
+	for i, field := range req.Which {
+		name := strings.ToLower(field)
+		canonical, ok := profileFields[name]
+		if !ok {
+			sensitive = true
+			if name == "password" {
+				if !d.user.Perm.Admin && d.user.LockPassword {
+					return http.StatusForbidden, nil
+				}
+				canonical = "Password"
+			} else {
+				canonical, ok = adminUserFields[name]
+				if !ok {
+					return http.StatusBadRequest, nil
+				}
+				if !d.user.Perm.Admin {
+					return http.StatusForbidden, nil
+				}
 			}
-		} else {
-			var suser *users.User
-			suser, err = d.store.Users.Get(d.server.Root, d.server.FollowExternalSymlinks, d.raw.(uint))
-			if err != nil {
-				return http.StatusInternalServerError, err
-			}
-			req.Data.Password = suser.Password
 		}
-
-		req.Which = []string{}
+		if selected[canonical] {
+			return http.StatusBadRequest, nil
+		}
+		selected[canonical] = true
+		req.Which[i] = canonical
+	}
+	if sensitive && d.settings.AuthMethod == auth.MethodJSONAuth && !users.CheckPwd(req.CurrentPassword, d.user.Password) {
+		return http.StatusBadRequest, fberrors.ErrCurrentPasswordIncorrect
+	}
+	if (all || selected["Perm"]) && req.Data.Perm.Share && !req.Data.Perm.Download {
+		return http.StatusBadRequest, fberrors.ErrShareRequiresDownload
 	}
 
-	for k, v := range req.Which {
-		v = cases.Title(language.English, cases.NoLower).String(v)
-		req.Which[k] = v
-
-		if v == "Password" {
-			if !d.user.Perm.Admin && d.user.LockPassword {
-				return http.StatusForbidden, nil
-			}
-
-			req.Data.Password, err = users.ValidateAndHashPwd(req.Data.Password, d.settings.MinimumPasswordLength)
-			if err != nil {
-				return http.StatusBadRequest, err
-			}
+	if all && req.Data.Password == "" {
+		suser, err := d.store.Users.Get(d.server.Root, d.server.FollowExternalSymlinks, d.raw.(uint))
+		if err != nil {
+			return errToStatus(err), err
 		}
-
-		for _, f := range NonModifiableFieldsForNonAdmin {
-			if !d.user.Perm.Admin && v == f {
-				return http.StatusForbidden, nil
-			}
+		req.Data.Password = suser.Password
+	} else if all || selected["Password"] {
+		req.Data.Password, err = users.ValidateAndHashPwd(req.Data.Password, d.settings.MinimumPasswordLength)
+		if err != nil {
+			return http.StatusBadRequest, err
 		}
 	}
 

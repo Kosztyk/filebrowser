@@ -89,6 +89,22 @@
               v-model.number="settings.work[key]"
               required
           /></label>
+          <h3>Retention, indexing and transfer policy</h3>
+          <label v-for="(label, key) in productLabels" :key="key"
+            >{{ label
+            }}<input
+              type="number"
+              min="1"
+              step="1"
+              v-model.number="settings.product[key]"
+              required /></label
+          ><label
+            ><input
+              type="checkbox"
+              v-model="settings.product.autoQuarantine"
+            />Automatically quarantine infected versions found by manual scans
+            (requires the initiating user's delete permission)</label
+          >
           <h3>ConvertX timeouts</h3>
           <p>Use durations such as 15s, 30m or 2h.</p>
           <label v-for="(label, key) in timeoutLabels" :key="key"
@@ -134,6 +150,23 @@ const limitLabels = {
   reserveBytes: "Minimum free bytes on destination",
   artifactBytes: "Prepared-download storage budget in bytes",
 };
+const productLabels = {
+  trashDays: "Recycle retention (days)",
+  trashBytes: "Recycle storage budget (bytes)",
+  historyDays: "Version retention (days)",
+  historyVersions: "Previous versions per file",
+  historyBytes: "History storage budget per scope (bytes)",
+  quarantineDays: "Quarantine retention (days)",
+  quarantineBytes: "Quarantine storage budget (bytes)",
+  downloadHours: "Prepared download availability (hours)",
+  catalogEntries: "Maximum catalog entries per scope",
+  catalogBytes: "Catalog metadata budget (bytes)",
+  reconcileMinutes: "External change reconciliation interval (minutes)",
+  requestFileBytes: "Default request per-file limit (bytes)",
+  requestDays: "Default request expiry (days)",
+  tokenDays: "Default API token expiry (days)",
+  tokenRequestsMinute: "Maximum API token requests per minute",
+};
 const timeoutLabels = {
   connectTimeout: "Connection / TLS",
   uploadTimeout: "File upload",
@@ -147,6 +180,10 @@ async function load() {
     if (auth.user?.perm.admin) {
       settings.value = await settingsApi.get();
       settings.value.work = { ...system.value.limits, ...settings.value.work };
+      settings.value.product = {
+        ...system.value.productPolicy,
+        ...settings.value.product,
+      };
       for (const name of integrations)
         diagnostics.value[name] = await fetchJSON(`/api/diagnostics/${name}`);
     }

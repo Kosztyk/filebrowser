@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/filebrowser/filebrowser/v2/files"
+	"github.com/filebrowser/filebrowser/v2/objectstore"
 	"net/http"
 	"net/url"
 	"os"
@@ -76,13 +77,18 @@ func renderJSON(w http.ResponseWriter, _ *http.Request, data interface{}) (int, 
 }
 
 func errToStatus(err error) int {
+	if errors.Is(err, files.ErrCapacity) || errors.Is(err, objectstore.ErrCache) {
+		return http.StatusInsufficientStorage
+	}
 	if errors.Is(err, files.ErrWriteConflict) {
 		return http.StatusConflict
 	}
 	switch {
+	case errors.Is(err, objectstore.ErrLease):
+		return http.StatusServiceUnavailable
 	case err == nil:
 		return http.StatusOK
-	case os.IsPermission(err):
+	case os.IsPermission(err), errors.Is(err, os.ErrPermission):
 		return http.StatusForbidden
 	case os.IsNotExist(err), errors.Is(err, libErrors.ErrNotExist):
 		return http.StatusNotFound
@@ -90,7 +96,7 @@ func errToStatus(err error) int {
 		return http.StatusConflict
 	case errors.Is(err, libErrors.ErrPermissionDenied):
 		return http.StatusForbidden
-	case errors.Is(err, libErrors.ErrInvalidRequestParams):
+	case errors.Is(err, os.ErrInvalid), errors.Is(err, libErrors.ErrInvalidRequestParams):
 		return http.StatusBadRequest
 	case errors.Is(err, libErrors.ErrRootUserDeletion):
 		return http.StatusForbidden

@@ -16,6 +16,10 @@
         <span>{{ $t("sidebar.myFiles") }}</span>
       </button>
 
+      <router-link class="action" to="/workspace/transfers" @click="closeHovers"
+        ><i class="material-icons">dashboard</i
+        ><span>Workspace</span></router-link
+      >
       <div v-if="user.perm.create">
         <button
           @click="showHover('newDir')"
@@ -90,9 +94,17 @@
       v-if="isFiles && !disableUsedPercentage"
       style="width: 90%; margin: 2em 2.5em 3em 2.5em"
     >
-      <progress-bar :val="usage.usedPercentage" size="small"></progress-bar>
+      <progress-bar
+        v-if="!usage.providerCapacityUnknown"
+        :val="usage.usedPercentage"
+        size="small"
+      ></progress-bar>
       <br />
-      {{ $t("sidebar.diskUsed", { used: usage.used, total: usage.total }) }}
+      <span v-if="usage.providerCapacityUnknown"
+        >{{ usage.used }} stored · provider capacity</span
+      ><span v-else>{{
+        $t("sidebar.diskUsed", { used: usage.used, total: usage.total })
+      }}</span>
     </div>
 
     <p class="credits">
@@ -136,7 +148,12 @@ import { files as api } from "@/api";
 import ProgressBar from "@/components/ProgressBar.vue";
 import prettyBytes from "pretty-bytes";
 
-const USAGE_DEFAULT = { used: "0 B", total: "0 B", usedPercentage: 0 };
+const USAGE_DEFAULT = {
+  used: "0 B",
+  total: "0 B",
+  usedPercentage: 0,
+  providerCapacityUnknown: false,
+};
 
 export default {
   name: "sidebar",
@@ -182,7 +199,10 @@ export default {
         usageStats = {
           used: prettyBytes(usage.used, { binary: true }),
           total: prettyBytes(usage.total, { binary: true }),
-          usedPercentage: Math.round((usage.used / usage.total) * 100),
+          usedPercentage: usage.total
+            ? Math.min(100, Math.round((usage.used / usage.total) * 100))
+            : 0,
+          providerCapacityUnknown: Boolean(usage.providerCapacityUnknown),
         };
       } finally {
         return Object.assign(this.usage, usageStats);

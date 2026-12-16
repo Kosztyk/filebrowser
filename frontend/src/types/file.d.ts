@@ -79,6 +79,9 @@ interface ConflictingItem {
 }
 
 interface ConflictingResource {
+  entry?: UploadEntry;
+  version?: FileVersion;
+  historyCount?: number;
   index: number;
   name: string;
   origin: ConflictingItem;

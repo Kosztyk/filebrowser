@@ -1,6 +1,25 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { checkConflict } from "@/utils/upload";
 import { files as api } from "@/api";
+import { productSend } from "@/api/product";
+const contextMock = vi.hoisted(() => ({ entries: [] as any[] }));
+vi.mock("@/api/product", () => ({
+  productSend: vi.fn(async (_path, body) =>
+    body.paths.map((path: string) => {
+      const row = contextMock.entries.find(
+        (e) => e.path.replace(/\\/g, "/") === path
+      );
+      return row
+        ? {
+            ...row,
+            path: row.path.replace(/\\/g, "/"),
+            exists: true,
+            version: { exists: true, size: row.size },
+          }
+        : { path, exists: false, version: { exists: false } };
+    })
+  ),
+}));
 
 vi.mock("@/api", () => ({
   files: {
@@ -30,11 +49,13 @@ type ServerEntry = {
 
 // The destination's direct listing, used for copy/move and for flat uploads.
 function mockListing(entries: ServerEntry[]) {
+  contextMock.entries = entries;
   vi.mocked(api.fetch).mockResolvedValue({ items: entries } as Resource);
 }
 
 // The recursive walk of the destination, used only for nested (folder) uploads.
 function mockRecursiveListing(entries: ServerEntry[]) {
+  contextMock.entries = entries;
   vi.mocked(api.fetchAll).mockResolvedValue(entries);
 }
 
@@ -55,6 +76,7 @@ function moveItem(name: string, dest: string, size = 12) {
 describe("checkConflict", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    contextMock.entries = [];
   });
 
   it("detects a conflict for a plain filename", async () => {
@@ -89,13 +111,13 @@ describe("checkConflict", () => {
       "/files/target/"
     );
 
-    expect(api.fetch).toHaveBeenCalledWith("/files/target/");
+    expect(productSend).toHaveBeenCalledWith("conflicts/", {
+      paths: ["/target/file.txt"],
+    });
     expect(api.fetchAll).not.toHaveBeenCalled();
   });
 
-  // ...but a folder upload lands entries below the destination, so it still
-  // needs the recursive listing to see them.
-  it("walks the destination tree for a nested upload", async () => {
+  it("checks nested upload paths without walking the destination tree", async () => {
     mockRecursiveListing([]);
 
     await checkConflict(
@@ -110,7 +132,10 @@ describe("checkConflict", () => {
       "/files/target/"
     );
 
-    expect(api.fetchAll).toHaveBeenCalledWith("/files/target/");
+    expect(productSend).toHaveBeenCalledWith("conflicts/", {
+      paths: ["/target/folder/file.txt"],
+    });
+    expect(api.fetchAll).not.toHaveBeenCalled();
     expect(api.fetch).not.toHaveBeenCalled();
   });
 
@@ -281,15 +306,22 @@ describe("checkConflict", () => {
     expect(conflicts).toHaveLength(0);
   });
 
-  it("returns no conflicts when the destination listing fails", async () => {
-    vi.mocked(api.fetch).mockRejectedValue(new Error("404"));
+  it("stops a copy or move when the destination listing fails", async () => {
+    vi.mocked(api.fetch).mockRejectedValueOnce(new Error("offline"));
+    await expect(
+      checkConflict(
+        [moveItem("file.txt", "/files/target/")],
+        "/files/target/",
+        true
+      )
+    ).rejects.toThrow("offline");
+  });
 
-    const conflicts = await checkConflict(
-      [moveItem("file.txt", "/files/target/")],
-      "/files/target/"
-    );
-
-    expect(conflicts).toHaveLength(0);
+  it("stops an upload when the server omits a conflict result", async () => {
+    vi.mocked(productSend).mockResolvedValueOnce([]);
+    await expect(
+      checkConflict([moveItem("file.txt", "/files/target/")], "/files/target/")
+    ).rejects.toThrow("Incomplete");
   });
 
   // Regression for #5980: a FileBrowser server running on Windows returns

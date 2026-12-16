@@ -474,7 +474,11 @@ import { useLayoutStore } from "@/stores/layout";
 import { collabora, users, files as api, share as shareApi } from "@/api";
 import { collaboraEnabled, enableExec } from "@/utils/constants";
 import * as upload from "@/utils/upload";
-import buttons from "@/utils/buttons";
+import {
+  runFileAction,
+  uploadSelection,
+  uploadEntries,
+} from "@/utils/fileActions";
 import css from "@/utils/css";
 import { throttle } from "lodash-es";
 import { Base64 } from "js-base64";
@@ -958,85 +962,33 @@ const copyCut = (event: Event | KeyboardEvent): void => {
 const paste = async (event: Event) => {
   if ((event.target as HTMLElement).tagName?.toLowerCase() === "input") return;
 
-  // TODO router location should it be
-  const items: any[] = [];
-
-  for (const item of clipboardStore.items) {
-    const from = item.from.endsWith("/") ? item.from.slice(0, -1) : item.from;
-    const to = route.path + encodeURIComponent(item.name);
-    items.push({
-      from,
-      to,
-      name: item.name,
-      size: item.size,
-      isDir: item.isDir,
-      modified: item.modified,
-      overwrite: false,
-      rename: clipboardStore.path == route.path,
-    });
-  }
-
-  if (items.length === 0) {
-    return;
-  }
-
-  const preselect = removePrefix(route.path) + items[0].name;
-
-  let action = (overwrite?: boolean, rename?: boolean) => {
-    api
-      .copy(items, overwrite, rename)
-      .then(() => {
-        fileStore.preselect = preselect;
-        fileStore.reload = true;
-      })
-      .catch($showError);
-  };
-
-  if (clipboardStore.key === "x") {
-    action = (overwrite, rename) => {
-      api
-        .move(items, overwrite, rename)
-        .then(() => {
-          clipboardStore.resetClipboard();
-          fileStore.preselect = preselect;
-          fileStore.reload = true;
-        })
-        .catch($showError);
-    };
-  }
-
   const path = route.path.endsWith("/") ? route.path : route.path + "/";
-  const conflict = await upload.checkConflict(items, path, true);
-
-  if (conflict.length > 0) {
-    layoutStore.showHover({
-      prompt: "resolve-conflict",
-      props: {
-        conflict: conflict,
-      },
-      confirm: (event: Event, result: Array<ConflictingResource>) => {
-        event.preventDefault();
-        layoutStore.closeHovers();
-        for (let i = result.length - 1; i >= 0; i--) {
-          const item = result[i];
-          if (item.checked.length == 2) {
-            items[item.index].rename = true;
-          } else if (item.checked.length == 1 && item.checked[0] == "origin") {
-            items[item.index].overwrite = true;
-          } else {
-            items.splice(item.index, 1);
-          }
-        }
-        if (items.length > 0) {
-          action();
-        }
-      },
-    });
-
-    return;
-  }
-
-  action(false, false);
+  const items = clipboardStore.items.map((item) => ({
+    from: item.from.endsWith("/") ? item.from.slice(0, -1) : item.from,
+    to: path + encodeURIComponent(item.name),
+    name: item.name,
+    size: item.size ?? 0,
+    isDir: !!item.isDir,
+    modified: item.modified,
+    overwrite: false,
+    rename: clipboardStore.path === route.path,
+  }));
+  const moving = clipboardStore.key === "x";
+  await runFileAction(
+    moving ? "move" : "copy",
+    items,
+    path,
+    layoutStore,
+    async (selected) => {
+      if (moving) {
+        await api.move(selected);
+        clipboardStore.resetClipboard();
+      } else await api.copy(selected);
+      fileStore.preselect = removePrefix(path) + selected[0].name;
+      fileStore.reload = true;
+    },
+    $showError
+  );
 };
 
 const columnsResize = () => {
@@ -1134,106 +1086,14 @@ const drop = async (event: DragEvent) => {
     }
   }
 
-  // Checking the destination hits the server, so show it is working rather
-  // than leaving the action looking inert until the upload starts.
-  buttons.loading("upload");
-  const conflict = await upload.checkConflict(files, path);
-
-  const preselect = removePrefix(path) + (files[0].fullPath || files[0].name);
-
-  if (conflict.length > 0) {
-    buttons.done("upload");
-    layoutStore.showHover({
-      prompt: "resolve-conflict",
-      props: {
-        conflict: conflict,
-        isUploadAction: true,
-      },
-      confirm: (event: Event, result: Array<ConflictingResource>) => {
-        event.preventDefault();
-        layoutStore.closeHovers();
-        for (let i = result.length - 1; i >= 0; i--) {
-          const item = result[i];
-          if (item.checked.length == 2) {
-            continue;
-          } else if (item.checked.length == 1 && item.checked[0] == "origin") {
-            files[item.index].overwrite = true;
-          } else {
-            files.splice(item.index, 1);
-          }
-        }
-        if (files.length > 0) {
-          upload.handleFiles(files, path);
-          fileStore.preselect = preselect;
-        }
-      },
-    });
-
-    return;
-  }
-
-  upload.handleFiles(files, path);
-  fileStore.preselect = preselect;
+  await uploadEntries(files, path, layoutStore, $showError, (first) => {
+    fileStore.preselect = removePrefix(path) + (first.fullPath || first.name);
+  });
 };
 
-const uploadInput = async (event: Event) => {
-  if (isArchiveView.value) return;
-  const files = (event.currentTarget as HTMLInputElement)?.files;
-  if (files === null) return;
-
-  const folder_upload = !!files[0].webkitRelativePath;
-
-  const uploadFiles: UploadList = [];
-  for (let i = 0; i < files.length; i++) {
-    const file = files[i];
-    const fullPath = folder_upload ? file.webkitRelativePath : undefined;
-    uploadFiles.push({
-      file,
-      name: file.name,
-      size: file.size,
-      isDir: false,
-      fullPath,
-    });
-  }
-
-  const path = route.path.endsWith("/") ? route.path : route.path + "/";
-
-  // Checking the destination hits the server, so show it is working rather
-  // than leaving the action looking inert until the upload starts.
-  buttons.loading("upload");
-  const conflict = await upload.checkConflict(uploadFiles, path);
-
-  if (conflict.length > 0) {
-    buttons.done("upload");
-    layoutStore.showHover({
-      prompt: "resolve-conflict",
-      props: {
-        conflict: conflict,
-        isUploadAction: true,
-      },
-      confirm: (event: Event, result: Array<ConflictingResource>) => {
-        event.preventDefault();
-        layoutStore.closeHovers();
-        for (let i = result.length - 1; i >= 0; i--) {
-          const item = result[i];
-          if (item.checked.length == 2) {
-            continue;
-          } else if (item.checked.length == 1 && item.checked[0] == "origin") {
-            uploadFiles[item.index].overwrite = true;
-          } else {
-            uploadFiles.splice(item.index, 1);
-          }
-        }
-        if (uploadFiles.length > 0) {
-          upload.handleFiles(uploadFiles, path);
-        }
-      },
-    });
-
-    return;
-  }
-
-  upload.handleFiles(uploadFiles, path);
+const uploadInput = (event: Event) => {
+  if (!isArchiveView.value)
+    return uploadSelection(event, route.path, layoutStore, $showError);
 };
 
 const resetOpacity = () => {

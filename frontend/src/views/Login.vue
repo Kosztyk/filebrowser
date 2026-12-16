@@ -45,6 +45,7 @@
 </template>
 
 <script setup lang="ts">
+import { loginDestination } from "@/utils/url";
 import { StatusError } from "@/api/utils";
 import * as auth from "@/utils/auth";
 import {
@@ -79,7 +80,7 @@ const submit = async (event: Event) => {
   event.preventDefault();
   event.stopPropagation();
 
-  const redirect = (route.query.redirect || "/files/") as string;
+  const redirect = loginDestination(route.query.redirect);
 
   let captcha = "";
   if (recaptcha) {
@@ -104,7 +105,7 @@ const submit = async (event: Event) => {
     }
 
     await auth.login(username.value, password.value, captcha);
-    router.push({ path: redirect });
+    router.push(redirect);
   } catch (e: any) {
     // console.error(e);
     if (e instanceof StatusError) {

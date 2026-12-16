@@ -19,6 +19,8 @@ import { login, validateLogin } from "@/utils/auth";
 
 const titles = {
   Login: "sidebar.login",
+  Workspace: "workspace.title",
+  FileRequest: "workspace.request",
   Share: "buttons.share",
   Files: "files.files",
   Settings: "sidebar.settings",
@@ -34,6 +36,23 @@ const titles = {
 };
 
 const routes = [
+  {
+    path: "/workspace/:tab?",
+    component: Layout,
+    meta: { requiresAuth: true },
+    children: [
+      {
+        path: "",
+        name: "Workspace",
+        component: () => import("@/views/Workspace.vue"),
+      },
+    ],
+  },
+  {
+    path: "/request/:cap",
+    name: "FileRequest",
+    component: () => import("@/views/FileRequest.vue"),
+  },
   {
     path: "/login",
     name: "Login",
@@ -193,7 +212,7 @@ router.beforeResolve(async (to, from) => {
   const authStore = useAuthStore();
 
   // this will only be null on first route
-  if (from.name == null) {
+  if (from.name == null && to.name !== "FileRequest") {
     try {
       await initAuth();
     } catch (error) {

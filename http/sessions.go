@@ -5,22 +5,22 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	bolt "go.etcd.io/bbolt"
 	"net/http"
 	"sort"
 	"strings"
 	"time"
+
+	bolt "go.etcd.io/bbolt"
 )
 
 type sessionRecord struct {
-	ID         string    `json:"id"`
-	Owner      uint      `json:"owner"`
-	Created    time.Time `json:"created"`
-	Seen       time.Time `json:"lastSeen"`
-	Expires    time.Time `json:"expires"`
-	Agent      string    `json:"agent"`
-	Revoked    bool      `json:"revoked"`
-	Credential string    `json:"-"`
+	ID      string    `json:"id"`
+	Owner   uint      `json:"owner"`
+	Created time.Time `json:"created"`
+	Seen    time.Time `json:"lastSeen"`
+	Expires time.Time `json:"expires"`
+	Agent   string    `json:"agent"`
+	Revoked bool      `json:"revoked"`
 }
 type storedSession struct {
 	sessionRecord
@@ -39,9 +39,17 @@ func sessionValid(r *http.Request, d *data, tk *authToken) bool {
 	if d.features == nil {
 		return true
 	}
+	if tk.ExpiresAt == nil {
+		return false
+	}
 	id := sessionKey(tk, r)
-	valid := false
-	e := d.features.m.journal.Update(func(tx *bolt.Tx) error {
+	password := credentialHash(d.user.Password)
+	valid, needsWrite := false, false
+	check := func(tx *bolt.Tx) error {
+		// Recheck inside the write transaction in case another request revoked
+		// the session while we were acquiring the writer lock.
+		valid = false
+		now := time.Now()
 		b := tx.Bucket([]byte("sessions-v1"))
 		v := b.Get([]byte(id))
 		var s storedSession
@@ -49,28 +57,33 @@ func sessionValid(r *http.Request, d *data, tk *authToken) bool {
 			if tk.ID != "" {
 				return nil
 			}
-			s.sessionRecord = sessionRecord{ID: id, Owner: d.user.ID, Created: time.Now(), Seen: time.Now(), Expires: tk.ExpiresAt.Time, Agent: boundedAgent(r.UserAgent())}
-			s.Credential = credentialHash(d.user.Password)
-		} else if e := json.Unmarshal(v, &s); e != nil {
-			return e
+			s.sessionRecord = sessionRecord{ID: id, Owner: d.user.ID, Created: now, Seen: now, Expires: tk.ExpiresAt.Time, Agent: boundedAgent(r.UserAgent())}
+			s.Credential = password
+		} else if err := json.Unmarshal(v, &s); err != nil {
+			return err
 		}
-		if s.Revoked || s.Owner != d.user.ID || time.Now().After(s.Expires) || s.Credential != credentialHash(d.user.Password) {
+		if s.Revoked || s.Owner != d.user.ID || !now.Before(s.Expires) || s.Credential != password {
 			return nil
 		}
 		valid = true
-		d.sessionID = id
-		if time.Since(s.Seen) > time.Minute || v == nil {
-			s.Seen = time.Now()
-			v, e := json.Marshal(s)
-			if e != nil {
-				return e
-			}
-			return b.Put([]byte(id), v)
+		if v != nil && now.Sub(s.Seen) < time.Minute {
+			return nil
 		}
-		return nil
-	})
-	return e == nil && valid
+		if !tx.Writable() {
+			needsWrite = true
+			return nil
+		}
+		s.Seen = now
+		return putJSON(tx, "sessions-v1", id, s)
+	}
+	journal := d.features.m.journal
+	if journal.View(check) != nil || (needsWrite && journal.Update(check) != nil) || !valid {
+		return false
+	}
+	d.sessionID = id
+	return true
 }
+
 func boundedAgent(s string) string {
 	if len(s) > 200 {
 		return s[:200]
@@ -92,6 +105,7 @@ func mintSession(r *http.Request, d *data, owner uint, password string) (string,
 	e = d.features.m.journal.Update(func(tx *bolt.Tx) error {
 		b := tx.Bucket([]byte("sessions-v1"))
 		var live []storedSession
+		var stale []string
 		c := b.Cursor()
 		count := 0
 		for k, v := c.First(); k != nil; k, v = c.Next() {
@@ -100,14 +114,18 @@ func mintSession(r *http.Request, d *data, owner uint, password string) (string,
 				return e
 			}
 			if time.Now().After(old.Expires) || (old.Revoked && !strings.HasPrefix(old.ID, "legacy-")) {
-				if e := c.Delete(); e != nil {
-					return e
-				}
+				stale = append(stale, string(k))
 				continue
 			}
 			count++
 			if old.Owner == owner && !old.Revoked {
 				live = append(live, old)
+			}
+		}
+		// Finish traversing first. A delete can change cursor positions.
+		for _, k := range stale {
+			if err := b.Delete([]byte(k)); err != nil {
+				return err
 			}
 		}
 		if count >= 10000 {
@@ -118,20 +136,12 @@ func mintSession(r *http.Request, d *data, owner uint, password string) (string,
 			old := live[0]
 			live = live[1:]
 			old.Revoked = true
-			v, e := json.Marshal(old)
-			if e != nil {
-				return e
-			}
-			if e = b.Put([]byte(old.ID), v); e != nil {
-				return e
+			if err := putJSON(tx, "sessions-v1", old.ID, old); err != nil {
+				return err
 			}
 		}
 
-		v, e := json.Marshal(s)
-		if e != nil {
-			return e
-		}
-		return b.Put([]byte(id), v)
+		return putJSON(tx, "sessions-v1", id, s)
 	})
 	return id, e
 }
@@ -145,9 +155,14 @@ var sessionsHandler = withUser(func(w http.ResponseWriter, r *http.Request, d *d
 	if target == "current" {
 		target = d.sessionID
 	}
-	e := d.features.m.journal.Update(func(tx *bolt.Tx) error {
+	run := d.features.m.journal.View
+	if r.Method == http.MethodDelete {
+		run = d.features.m.journal.Update
+	}
+	e := run(func(tx *bolt.Tx) error {
 		b := tx.Bucket([]byte("sessions-v1"))
-		return b.ForEach(func(k, v []byte) error {
+		var revoked []storedSession
+		err := b.ForEach(func(k, v []byte) error {
 			var s storedSession
 			if e := json.Unmarshal(v, &s); e != nil {
 				return e
@@ -157,17 +172,24 @@ var sessionsHandler = withUser(func(w http.ResponseWriter, r *http.Request, d *d
 			}
 			if r.Method == http.MethodDelete && (target == string(k) || target == "all" && s.Owner == d.user.ID) {
 				s.Revoked = true
-				v, e := json.Marshal(s)
-				if e != nil {
-					return e
-				}
-				return b.Put(k, v)
+				revoked = append(revoked, s)
+				return nil
 			}
 			if !s.Revoked && time.Now().Before(s.Expires) {
 				out = append(out, map[string]any{"id": s.ID, "owner": s.Owner, "created": s.Created, "lastSeen": s.Seen, "expires": s.Expires, "agent": s.Agent, "current": s.ID == d.sessionID})
 			}
 			return nil
 		})
+		if err != nil {
+			return err
+		}
+		// bbolt prohibits mutating a bucket during ForEach.
+		for _, s := range revoked {
+			if err := putJSON(tx, "sessions-v1", s.ID, s); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 	if e != nil {
 		return http.StatusInternalServerError, e

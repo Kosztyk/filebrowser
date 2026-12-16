@@ -4,7 +4,8 @@ FROM alpine:3.24.3@sha256:be2656061b536c1883c4034790e21d0a09c5aaaf51968b89368a3c
 # install and copy ca-certificates, mailcap, and tini-static; download JSON.sh
 RUN apk update && \
     apk --no-cache add ca-certificates mailcap tini-static && \
-    wget -O /JSON.sh https://raw.githubusercontent.com/dominictarr/JSON.sh/0d5e5c77365f63809bf6e77ef44a1f34b0e05840/JSON.sh
+    wget -O /JSON.sh https://raw.githubusercontent.com/dominictarr/JSON.sh/0d5e5c77365f63809bf6e77ef44a1f34b0e05840/JSON.sh && \
+    echo "c741d553700f9b1ecf887ea28eda3ad8137a8709985e3f1842fb89dfcb94a18d  /JSON.sh" | sha256sum -c -
 
 ## Second stage: Use lightweight BusyBox image for final runtime environment
 FROM busybox:1.38.0-musl@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6

@@ -102,7 +102,11 @@
             >
               {{ t("upload.retryProcessing") }}</button
             ><button
-              v-if="!['ready', 'cancelled', 'expired'].includes(item.status)"
+              v-if="
+                !['ready', 'cancelled', 'expired', 'rejected'].includes(
+                  item.status
+                )
+              "
               class="button button--flat"
               @click="store.cancel(item)"
             >

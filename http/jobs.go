@@ -26,33 +26,41 @@ import (
 var jobsBucket = []byte("jobs-v1")
 
 type Job struct {
-	Pending   *publicationIntent           `json:"-"`
-	Published map[string]files.FileVersion `json:"-"`
-	Draft     json.RawMessage              `json:"-"`
-	ID        string                       `json:"id"`
-	Kind      string                       `json:"kind"`
-	Owner     uint                         `json:"owner"`
-	Scope     string                       `json:"-"`
-	State     string                       `json:"state"`
-	Phase     string                       `json:"phase"`
-	Message   string                       `json:"message,omitempty"`
-	Completed int64                        `json:"completed"`
-	Total     int64                        `json:"total"`
-	Created   time.Time                    `json:"created"`
-	Updated   time.Time                    `json:"updated"`
-	Retryable bool                         `json:"retryable"`
-	Result    json.RawMessage              `json:"result,omitempty"`
-	Payload   json.RawMessage              `json:"-"`
-	Key       string                       `json:"-"`
-	Upstream  *convertXSubmitResponse      `json:"-"`
-	Versions  map[string]files.FileVersion `json:"-"`
+	integrationPolicy string
+	failureStatus     int
+	APIID             string                       `json:"-"`
+	Paths             []string                     `json:"-"`
+	Pending           *publicationIntent           `json:"-"`
+	Published         map[string]files.FileVersion `json:"-"`
+	Draft             json.RawMessage              `json:"-"`
+	ID                string                       `json:"id"`
+	Kind              string                       `json:"kind"`
+	Owner             uint                         `json:"owner"`
+	Scope             string                       `json:"-"`
+	State             string                       `json:"state"`
+	Phase             string                       `json:"phase"`
+	Message           string                       `json:"message,omitempty"`
+	Completed         int64                        `json:"completed"`
+	Total             int64                        `json:"total"`
+	Created           time.Time                    `json:"created"`
+	Updated           time.Time                    `json:"updated"`
+	Retryable         bool                         `json:"retryable"`
+	Result            json.RawMessage              `json:"result,omitempty"`
+	Payload           json.RawMessage              `json:"-"`
+	Key               string                       `json:"-"`
+	Upstream          *convertXSubmitResponse      `json:"-"`
+	Versions          map[string]files.FileVersion `json:"-"`
 }
 
 // diskJob keeps private execution data out of API responses.
 type diskJob struct {
-	Pending   *publicationIntent
-	Published map[string]files.FileVersion
-	Draft     json.RawMessage
+	IntegrationPolicy string
+	FailureStatus     int
+	APIID             string
+	Paths             []string
+	Pending           *publicationIntent
+	Published         map[string]files.FileVersion
+	Draft             json.RawMessage
 	Job
 	Scope    string
 	Payload  json.RawMessage
@@ -62,12 +70,19 @@ type diskJob struct {
 }
 
 func encodeJob(j Job) ([]byte, error) {
-	return json.Marshal(diskJob{Job: j, Scope: j.Scope, Payload: j.Payload, Key: j.Key, Upstream: j.Upstream, Versions: j.Versions, Pending: j.Pending, Published: j.Published, Draft: j.Draft})
+	return json.Marshal(diskJob{IntegrationPolicy: j.integrationPolicy, FailureStatus: j.failureStatus, APIID: j.APIID, Paths: j.Paths, Job: j, Scope: j.Scope, Payload: j.Payload, Key: j.Key, Upstream: j.Upstream, Versions: j.Versions, Pending: j.Pending, Published: j.Published, Draft: j.Draft})
 }
 func decodeJob(b []byte) (Job, error) {
 	var d diskJob
 	e := json.Unmarshal(b, &d)
 	j := d.Job
+	j.integrationPolicy = d.IntegrationPolicy
+	j.failureStatus = d.FailureStatus
+	j.APIID = d.APIID
+	j.Paths = d.Paths
+	if len(j.Paths) == 0 {
+		j.Paths = payloadPaths(j.Kind, j.Payload)
+	}
 	j.Pending = d.Pending
 	j.Published = d.Published
 	j.Draft = d.Draft
@@ -80,13 +95,37 @@ func decodeJob(b []byte) (Job, error) {
 }
 
 type featureRuntime struct {
-	artifacts sync.Mutex
-	indexing  sync.Mutex
-	office    sync.Mutex
-	m         *UploadManager
-	mu        sync.Mutex
-	running   map[string]context.CancelFunc
-	wake      chan struct{}
+	retention    sync.Map // ids with an active retention transition
+	catalogMu    sync.Mutex
+	quotaMu      sync.Mutex
+	quotaTrack   map[uint]*quotaTracker
+	quotaUploads map[string]quotaUpload
+	artifacts    sync.Mutex
+	indexing     sync.Mutex
+	office       [64]sync.Mutex
+	m            *UploadManager
+	mu           sync.Mutex
+	running      map[string]context.CancelFunc
+	wake         chan struct{}
+}
+
+// A dropped HTTP response does not imply a failed upstream submission.
+// A signed-off retry is required until an upstream id was durably recorded.
+func recoverInterruptedJob(j *Job) {
+	if j.State != "running" {
+		return
+	}
+	j.Retryable = false
+	switch {
+	case j.Phase == "submitting" && j.Upstream == nil:
+		j.State = "needs_review"
+		j.Message = "Submission outcome unknown. Check the external service before retrying."
+	case j.Phase == "publishing" && j.Pending == nil:
+		j.State = "needs_review"
+		j.Message = "Publication outcome unknown. Check the destination before retrying."
+	default:
+		j.State = "queued"
+	}
 }
 
 func newFeatureRuntime(m *UploadManager, start ...bool) (*featureRuntime, error) {
@@ -98,29 +137,41 @@ func newFeatureRuntime(m *UploadManager, start ...bool) (*featureRuntime, error)
 			}
 		}
 		b := tx.Bucket(jobsBucket)
-		return b.ForEach(func(k, v []byte) error {
-			j, e := decodeJob(v)
-			if e != nil {
-				return e
+		var interrupted []string
+		if err := b.ForEach(func(k, v []byte) error {
+			var status struct{ State string }
+			if err := json.Unmarshal(v, &status); err != nil {
+				return err
 			}
-			if j.State == "running" {
-				if (j.Phase == "submitting" && j.Upstream == nil) || (j.Phase == "publishing" && j.Pending == nil) {
-					j.State = "needs_review"
-					j.Message = "Upstream submission outcome is unknown. Check the external service before starting another operation."
-				} else {
-					j.State = "queued"
-				}
-				j.Updated = time.Now()
-				v, e = encodeJob(j)
-				if e != nil {
-					return e
-				}
-				return b.Put(k, v)
+			if status.State == "running" {
+				interrupted = append(interrupted, string(k))
 			}
 			return nil
-		})
+		}); err != nil {
+			return err
+		}
+		// Bolt forbids mutating a bucket during ForEach.
+		for _, id := range interrupted {
+			j, err := decodeJob(b.Get([]byte(id)))
+			if err != nil {
+				return err
+			}
+			recoverInterruptedJob(&j)
+			j.Updated = time.Now()
+			v, err := encodeJob(j)
+			if err != nil {
+				return err
+			}
+			if err = b.Put([]byte(id), v); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 	if e != nil {
+		return nil, e
+	}
+	if e = f.initializeProduct(); e != nil {
 		return nil, e
 	}
 	for _, j := range f.list() {
@@ -148,6 +199,7 @@ func newFeatureRuntime(m *UploadManager, start ...bool) (*featureRuntime, error)
 	if len(start) == 0 || start[0] {
 		m.workers.Add(1)
 		go func() { defer m.workers.Done(); f.worker("index") }()
+		f.startMaintenance()
 	}
 	return f, nil
 }
@@ -165,7 +217,9 @@ func (f *featureRuntime) get(id string) (Job, error) {
 	return j, e
 }
 func (f *featureRuntime) change(id string, fn func(*Job) error) error {
-	return f.m.journal.Update(func(tx *bolt.Tx) error {
+	var before string
+	var updated Job
+	e := f.m.journal.Update(func(tx *bolt.Tx) error {
 		b := tx.Bucket(jobsBucket)
 		v := b.Get([]byte(id))
 		if v == nil {
@@ -175,16 +229,22 @@ func (f *featureRuntime) change(id string, fn func(*Job) error) error {
 		if e != nil {
 			return e
 		}
+		before = j.State
 		if e = fn(&j); e != nil {
 			return e
 		}
 		j.Updated = time.Now()
+		updated = j
 		v, e = encodeJob(j)
 		if e != nil {
 			return e
 		}
 		return b.Put([]byte(id), v)
 	})
+	if e == nil && before != updated.State {
+		f.activity(Activity{Owner: updated.Owner, Scope: updated.Scope, Kind: "job_" + updated.State, JobID: id, Path: firstJobPath(updated), Message: updated.Kind + ": " + updated.Message})
+	}
+	return e
 }
 func (f *featureRuntime) list() (out []Job) {
 	_ = f.m.journal.View(func(tx *bolt.Tx) error {
@@ -204,29 +264,33 @@ func (f *featureRuntime) submit(d *data, kind string, payload any, paths []strin
 		return Job{}, e
 	}
 	scope := afero.FullBaseFsPath(files.BasePath(d.user.Fs), "/")
-	sum := sha256.Sum256(append([]byte(fmt.Sprintf("%d:%s:%s:%s:", d.user.ID, scope, kind, d.idempotency)), raw...))
+	apiID := ""
+	if d.apiCredential != nil {
+		apiID = d.apiCredential.ID
+	}
+	sum := sha256.Sum256(append([]byte(fmt.Sprintf("%d:%s:%s:%s:%s:", d.user.ID, scope, kind, d.idempotency, apiID)), raw...))
 	key := hex.EncodeToString(sum[:])
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	all := f.list()
 	active := 0
 	for _, old := range all {
-		if d.idempotency != "" && old.Key == key && old.State == "succeeded" {
-			return old, nil
-		}
-	}
-	for _, old := range all {
-		if old.State == "queued" || old.State == "running" || old.State == "needs_review" {
+		inProgress := old.State == "queued" || old.State == "running" || old.State == "needs_review"
+		if inProgress {
 			active++
-			if old.Key == key {
-				return old, nil
+		}
+		if old.Key == key && (inProgress || d.idempotency != "" && old.State == "succeeded") {
+			if !jobVisible(d, old) {
+				return Job{}, os.ErrPermission
 			}
+			return old, nil
 		}
 	}
 	if active >= d.settings.Work.Effective().MaxJobs {
 		return Job{}, errors.New("background queue capacity reached")
 	}
-	j := Job{ID: newFileActionJobID(), Kind: kind, Owner: d.user.ID, Scope: scope, State: "queued", Phase: "queued", Payload: raw, Key: key, Created: time.Now(), Updated: time.Now(), Versions: map[string]files.FileVersion{}}
+	j := Job{APIID: apiID, Paths: jobPaths(paths, payloadPaths(kind, raw)), ID: newFileActionJobID(), Kind: kind, Owner: d.user.ID, Scope: scope, State: "queued", Phase: "queued", Payload: raw, Key: key, Created: time.Now(), Updated: time.Now(), Versions: map[string]files.FileVersion{}}
+	j.integrationPolicy = jobIntegrationPolicy(d, kind)
 	for _, p := range paths {
 		v, e := files.Version(d.user.Fs, p)
 		if e != nil {
@@ -236,15 +300,11 @@ func (f *featureRuntime) submit(d *data, kind string, payload any, paths []strin
 	}
 	e = f.m.journal.Update(func(tx *bolt.Tx) error {
 		b := tx.Bucket(jobsBucket)
-		c := b.Cursor()
-		count := b.Stats().KeyN
-		for k, v := c.First(); k != nil; k, v = c.Next() {
-			old, e := decodeJob(v)
-			if e != nil {
-				return e
-			}
-			if jobTerminal(old.State) && (old.Updated.Before(time.Now().Add(-7*24*time.Hour)) || count >= 10000) {
-				if e = c.Delete(); e != nil {
+		count := len(all)
+		expired := time.Now().Add(-7 * 24 * time.Hour)
+		for _, old := range all {
+			if jobTerminal(old.State) && (old.Updated.Before(expired) || count >= 10000) {
+				if e = b.Delete([]byte(old.ID)); e != nil {
 					return e
 				}
 				count--
@@ -260,6 +320,7 @@ func (f *featureRuntime) submit(d *data, kind string, payload any, paths []strin
 		return b.Put([]byte(j.ID), v)
 	})
 	if e == nil {
+		f.activity(Activity{Owner: j.Owner, Scope: j.Scope, Kind: "job_queued", JobID: j.ID, Message: j.Kind, Path: firstJobPath(j)})
 		select {
 		case f.wake <- struct{}{}:
 		default:
@@ -282,7 +343,17 @@ func (f *featureRuntime) jobData(j Job) (*data, error) {
 	if filepath.Clean(afero.FullBaseFsPath(files.BasePath(u.Fs), "/")) != filepath.Clean(j.Scope) {
 		return nil, os.ErrPermission
 	}
-	return &data{Runner: &runner.Runner{Enabled: f.m.server.EnableExec, Settings: set}, settings: set, server: f.m.server, store: f.m.store, user: u, features: f}, nil
+	d := &data{Runner: &runner.Runner{Enabled: f.m.server.EnableExec, Settings: set}, settings: set, server: f.m.server, store: f.m.store, user: u, features: f}
+	if j.APIID != "" {
+		if e = bindStoredCredential(d, f.m.journal, j.APIID); e != nil {
+			return nil, e
+		}
+	}
+	if j.integrationPolicy != "" && jobIntegrationPolicy(d, j.Kind) != j.integrationPolicy {
+		return nil, os.ErrPermission
+	}
+	f.attach(d)
+	return d, nil
 }
 func (f *featureRuntime) worker(kinds ...string) {
 	indexWorker := len(kinds) > 0 && kinds[0] == "index"
@@ -302,13 +373,19 @@ func (f *featureRuntime) worker(kinds ...string) {
 			var chosen Job
 			f.mu.Lock()
 			for _, j := range f.list() {
-				if j.State == "queued" && ((j.Kind == "index") == indexWorker) {
+				if j.State == "queued" && ((j.Kind == "index" || j.Kind == "catalog") == indexWorker) {
 					chosen = j
 					break
 				}
 			}
 			if chosen.ID != "" {
-				if e := f.change(chosen.ID, func(j *Job) error { j.State = "running"; return nil }); e != nil {
+				if e := f.change(chosen.ID, func(j *Job) error {
+					if j.State != "queued" {
+						return ErrUploadState
+					}
+					j.State = "running"
+					return nil
+				}); e != nil {
 					chosen = Job{}
 				}
 			}
@@ -323,20 +400,28 @@ func (f *featureRuntime) worker(kinds ...string) {
 func (f *featureRuntime) execute(j Job) {
 	ctx, cancel := context.WithTimeout(f.m.ctx, 24*time.Hour)
 	f.mu.Lock()
+	// Cancellation may have won the interval between worker claim and dispatch.
+	claimed, err := f.get(j.ID)
+	if err != nil || claimed.State != "running" || f.running[j.ID] != nil {
+		f.mu.Unlock()
+		cancel()
+		return
+	}
+	j = claimed
 	f.running[j.ID] = cancel
 	f.mu.Unlock()
 	defer func() { cancel(); f.mu.Lock(); delete(f.running, j.ID); f.mu.Unlock() }()
 	var result any
 	var e error
+	var d *data
 	func() {
 		defer func() {
 			if recover() != nil {
 				e = errors.New("job stopped unexpectedly; inspect server logs before retrying")
 			}
 		}()
-		d, err := f.jobData(j)
-		if err != nil {
-			e = err
+		d, e = f.jobData(j)
+		if e != nil {
 			return
 		}
 		for p, v := range j.Versions {
@@ -352,31 +437,32 @@ func (f *featureRuntime) execute(j Job) {
 		}
 		result, e = f.run(ctx, &j, d)
 	}()
-	if f.m.ctx.Err() != nil {
+	if e != nil && f.m.ctx.Err() != nil {
 		_ = f.change(j.ID, func(current *Job) error {
-			if (current.Phase == "submitting" && current.Upstream == nil) || (current.Phase == "publishing" && current.Pending == nil) {
-				current.State = "needs_review"
-				current.Message = "Submission outcome unknown; check upstream before retrying"
-			} else {
-				current.State = "queued"
-			}
+			recoverInterruptedJob(current)
 			return nil
 		})
 		return
 	}
 	message := ""
 	if e != nil {
-		message = e.Error()
-		if d, err := f.jobData(j); err == nil {
-			message = redactDiagnostic(message, d)
+		// Redact with the credentials used for this request, even if they
+		// changed or were revoked while the operation was running.
+		message = "Job owner, permissions, or integration settings changed."
+		if d != nil {
+			message = redactDiagnostic(e.Error(), d)
 		}
 	}
 	_ = f.change(j.ID, func(current *Job) error {
-		if current.State == "cancelled" || current.State == "needs_review" {
+		if current.State != "running" {
 			return nil
 		}
 		if e != nil {
 			current.State = "failed"
+			current.failureStatus = erugoUpstreamStatus(e)
+			if current.failureStatus == 0 {
+				current.failureStatus = errToStatus(e)
+			}
 			current.Message = "Operation failed: " + message
 			current.Retryable = (current.Phase != "submitting" || current.Upstream != nil) && current.Pending == nil && current.Phase != "publishing" && !errors.Is(e, files.ErrWriteConflict) && !errors.Is(e, os.ErrPermission)
 			if current.Phase == "submitting" && current.Upstream == nil {
@@ -400,7 +486,7 @@ func safeJobMessage(s string) string {
 func (f *featureRuntime) phase(j *Job, phase string) error {
 	j.Phase = phase
 	return f.change(j.ID, func(c *Job) error {
-		if c.State == "cancelled" {
+		if c.State != "running" && c.State != "queued" {
 			return context.Canceled
 		}
 		c.Phase = phase
@@ -408,10 +494,26 @@ func (f *featureRuntime) phase(j *Job, phase string) error {
 	})
 }
 func (f *featureRuntime) progress(id string, n, total int64) {
-	_ = f.change(id, func(j *Job) error { j.Completed = n; j.Total = total; return nil })
+	_ = f.change(id, func(j *Job) error {
+		if j.State != "running" && j.State != "queued" {
+			return context.Canceled
+		}
+		j.Completed, j.Total = n, total
+		return nil
+	})
 }
 func (f *featureRuntime) run(ctx context.Context, j *Job, d *data) (any, error) {
 	switch j.Kind {
+	case "trash":
+		var p struct{ Path string }
+		if e := json.Unmarshal(j.Payload, &p); e != nil {
+			return nil, e
+		}
+		return f.trash(ctx, d, p.Path)
+	case "catalog":
+		return f.buildCatalog(ctx, j, d)
+	case "storage":
+		return f.reconcileStorage(ctx, j, d)
 	case "index":
 		return f.indexDirectory(ctx, j, d)
 	case "scan":
@@ -419,20 +521,13 @@ func (f *featureRuntime) run(ctx context.Context, j *Job, d *data) (any, error) 
 		if e := json.Unmarshal(j.Payload, &p); e != nil {
 			return nil, e
 		}
-		if !d.user.Perm.Download || !d.Check(p.Path) {
-			return nil, os.ErrPermission
+		return f.scanTree(ctx, j, d, p.Path)
+	case "quarantine_scan":
+		var p struct{ ID string }
+		if e := json.Unmarshal(j.Payload, &p); e != nil {
+			return nil, e
 		}
-		n, threat, e := scanExistingPathWithClamAV(withJobProgress(ctx, f, j.ID), d, p.Path)
-		f.progress(j.ID, int64(n), 0)
-		r := cleanClamAVPathScanResponse(p.Path, n)
-		r.JobID = j.ID
-		if threat != nil {
-			r.Status = "infected"
-			r.Infected = true
-			r.Threat = cleanClamAVMessage(threat.Threat, threat.FileName)
-			r.Message = manualClamAVThreatMessage(threat)
-		}
-		return r, e
+		return f.scanQuarantine(ctx, j, d, p.ID)
 	case "archive":
 		var req archiveCreateRequest
 		if e := json.Unmarshal(j.Payload, &req); e != nil {
@@ -463,10 +558,21 @@ func (f *featureRuntime) run(ctx context.Context, j *Job, d *data) (any, error) 
 		if e := json.Unmarshal(j.Payload, &p); e != nil {
 			return nil, e
 		}
-		if !d.user.Perm.Create || (p.Override && !d.user.Perm.Modify) {
+		if !d.user.Perm.Download || !d.user.Perm.Create || !d.Check(p.Path) || !d.Check(p.Destination) || (p.Override && !d.user.Perm.Modify) {
 			return nil, os.ErrPermission
 		}
-		n, e := extractArchiveTo(withJobProgress(ctx, f, j.ID), d, p.Path, p.Inner, p.Destination, p.Override)
+		var n int
+		e := d.RunHook(func() error {
+			if before, ok := j.Versions[p.Path]; ok {
+				current, err := files.Version(d.user.Fs, p.Path)
+				if err != nil || current != before {
+					return files.ErrWriteConflict
+				}
+			}
+			var err error
+			n, err = extractArchiveTo(withJobProgress(ctx, f, j.ID), d, p.Path, p.Inner, p.Destination, p.Override)
+			return err
+		}, "upload", p.Path, p.Destination, d.user)
 		return archiveExtractResponse{Destination: p.Destination, Extracted: n}, e
 	case "erugo":
 		return f.erugo(ctx, j, d)
@@ -480,7 +586,7 @@ var jobsListHandler = withUser(func(w http.ResponseWriter, r *http.Request, d *d
 	out := []Job{}
 	if d.features != nil {
 		for _, j := range d.features.list() {
-			if j.Owner == d.user.ID || d.user.Perm.Admin {
+			if jobVisible(d, j) {
 				out = append(out, j)
 			}
 		}
@@ -497,22 +603,28 @@ var jobControlHandler = withUser(func(w http.ResponseWriter, r *http.Request, d 
 		id = muxJobID(r)
 	}
 	j, e := d.features.get(id)
-	if e != nil || j.Owner != d.user.ID && !d.user.Perm.Admin {
+	if e != nil || !jobVisible(d, j) {
 		return http.StatusNotFound, nil
 	}
 	if r.Method == http.MethodGet {
 		return renderJSON(w, r, j)
 	}
+	if d.apiCredential != nil && d.apiCredential.ID != j.APIID {
+		return http.StatusForbidden, nil
+	}
 	action := r.URL.Query().Get("action")
 	d.features.mu.Lock()
 	defer d.features.mu.Unlock()
+	if action != "cancel" && d.features.running[id] != nil {
+		return http.StatusConflict, nil
+	}
 	switch action {
 	case "cancel":
-		if jobTerminal(j.State) || j.Phase == "publishing" {
+		if (j.State != "queued" && j.State != "running") || j.Phase == "publishing" {
 			return http.StatusConflict, nil
 		}
 		e = d.features.change(id, func(j *Job) error {
-			if jobTerminal(j.State) || j.Phase == "publishing" {
+			if (j.State != "queued" && j.State != "running") || j.Phase == "publishing" {
 				return ErrUploadState
 			}
 			j.State = "cancelled"
@@ -520,9 +632,9 @@ var jobControlHandler = withUser(func(w http.ResponseWriter, r *http.Request, d 
 			if j.Kind == "extract" {
 				j.Message = "Extraction cancelled; files already published remain."
 			}
-			if j.Kind == "erugo" && j.Phase == "submitting" {
+			if (j.Kind == "erugo" || j.Kind == "convert") && j.Phase == "submitting" && j.Upstream == nil {
 				j.State = "needs_review"
-				j.Message = "Cancelled locally; check Erugo before retrying."
+				j.Message = "Cancelled locally. Check the external service before retrying."
 			}
 			return nil
 		})
@@ -536,9 +648,7 @@ var jobControlHandler = withUser(func(w http.ResponseWriter, r *http.Request, d 
 			if j.State != "needs_review" || j.Phase != "submitting" || j.Upstream != nil || j.Pending != nil || (j.Kind != "convert" && j.Kind != "erugo") {
 				return ErrUploadState
 			}
-			j.State = "queued"
-			j.Phase = "queued"
-			j.Message = ""
+			resetJobForRetry(j)
 			return nil
 		})
 		if e == nil {
@@ -565,8 +675,7 @@ var jobControlHandler = withUser(func(w http.ResponseWriter, r *http.Request, d 
 			if j.State != "failed" || !j.Retryable {
 				return ErrUploadState
 			}
-			j.State = "queued"
-			j.Message = ""
+			resetJobForRetry(j)
 			return nil
 		})
 		select {
@@ -582,11 +691,17 @@ var jobControlHandler = withUser(func(w http.ResponseWriter, r *http.Request, d 
 	return errToStatus(e), e
 })
 
+func resetJobForRetry(j *Job) {
+	j.State, j.Phase, j.Message = "queued", "queued", ""
+	j.Retryable, j.failureStatus = false, 0
+	j.Completed, j.Total = int64(len(j.Published)), 0
+}
+
 func muxJobID(r *http.Request) string { return mux.Vars(r)["id"] }
 
 func legacyJobStatus(w http.ResponseWriter, r *http.Request, d *data, id, kind string) (int, error) {
 	j, e := d.features.get(id)
-	if e != nil || j.Kind != kind || j.Owner != d.user.ID && !d.user.Perm.Admin {
+	if e != nil || j.Kind != kind || !jobVisible(d, j) {
 		return http.StatusNotFound, nil
 	}
 	if j.State == "succeeded" {
@@ -629,4 +744,44 @@ func (c contextReader) Read(p []byte) (int, error) {
 		return 0, e
 	}
 	return c.r.Read(p)
+}
+
+// Legacy synchronous callers wait for the same bounded, persistent work as
+// asynchronous clients. A disconnected waiter can retrieve the saved result.
+func awaitSubmittedJob(w http.ResponseWriter, r *http.Request, d *data, j Job) (int, error) {
+	w.Header().Set("X-Filebrowser-Job-ID", j.ID)
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+	for j.State == "running" || j.State == "queued" {
+		select {
+		case <-r.Context().Done():
+			return http.StatusRequestTimeout, r.Context().Err()
+		case <-d.features.m.ctx.Done():
+			return http.StatusServiceUnavailable, nil
+		case <-ticker.C:
+		}
+		var err error
+		j, err = d.features.get(j.ID)
+		if err != nil {
+			return errToStatus(err), err
+		}
+	}
+	fresh, err := d.features.jobData(j)
+	if err != nil || !jobVisible(fresh, j) || !jobVisible(d, j) {
+		return http.StatusForbidden, nil
+	}
+	switch j.State {
+	case "succeeded":
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		_, err = w.Write(j.Result)
+		return 0, err
+	case "failed", "needs_review":
+		status := j.failureStatus
+		if status == 0 {
+			status = http.StatusBadGateway
+		}
+		return status, errors.New(j.Message)
+	default:
+		return http.StatusConflict, nil
+	}
 }

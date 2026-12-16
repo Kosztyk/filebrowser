@@ -1,5 +1,5 @@
-import { fetchURL, removePrefix, createURL } from "./utils";
-import { baseURL } from "@/utils/constants";
+import { fetchURL, removePrefix, createURL, downloadURL } from "./utils";
+import { encodePath } from "@/utils/url";
 
 export async function fetch(url: string, password: string = "") {
   url = removePrefix(url);
@@ -38,31 +38,19 @@ export function download(
   token: string,
   ...files: string[]
 ) {
-  let url = `${baseURL}/api/public/dl/${hash}`;
-
-  if (files.length === 1) {
-    url += files[0] + "?";
-  } else {
-    let arg = "";
-
-    for (const file of files) {
-      arg += file + ",";
-    }
-
-    arg = arg.substring(0, arg.length - 1);
-    arg = encodeURIComponent(arg);
-    url += `/?files=${arg}&`;
-  }
-
-  if (format) {
-    url += `algo=${format}&`;
-  }
-
-  if (token) {
-    url += `token=${token}&`;
-  }
-
-  window.open(url);
+  const paths = files.map((path) =>
+    encodePath(path.startsWith("/") ? path : "/" + path)
+  );
+  window.open(
+    downloadURL(
+      "/api/public/dl/" + encodeURIComponent(hash),
+      paths,
+      format,
+      token
+    ),
+    "_blank",
+    "noopener,noreferrer"
+  );
 }
 
 export function getDownloadURL(res: Resource, inline = false) {

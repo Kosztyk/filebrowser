@@ -23,6 +23,7 @@ type User struct {
 	Username              string        `storm:"unique" json:"username"`
 	Password              string        `json:"password"`
 	Scope                 string        `json:"scope"`
+	QuotaBytes            int64         `json:"quotaBytes"`
 	Locale                string        `json:"locale"`
 	LockPassword          bool          `json:"lockPassword"`
 	ViewMode              ViewMode      `json:"viewMode"`
@@ -89,6 +90,9 @@ func (u *User) Clean(baseScope string, followExternalSymlinks bool, fields ...st
 		}
 	}
 
+	if u.QuotaBytes < 0 {
+		return fberrors.ErrInvalidDataType
+	}
 	if u.Fs == nil {
 		scope := u.Scope
 		scope = filepath.Join(baseScope, filepath.Join("/", scope))

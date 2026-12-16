@@ -55,6 +55,7 @@ var textPreviewHandler = withUser(func(w http.ResponseWriter, r *http.Request, d
 			reader.Comma = delim[0]
 		}
 		used := int64(0)
+		cells := 0
 		for len(rows) < 2000 {
 			row, err := reader.Read()
 			if err != nil {
@@ -67,6 +68,17 @@ var textPreviewHandler = withUser(func(w http.ResponseWriter, r *http.Request, d
 			if end == int64(len(buffer)) && offset+end < info.Size() && len(buffer) > 0 && buffer[len(buffer)-1] != '\n' {
 				break
 			}
+			// Limit DOM and JSON expansion independently of the input byte cap.
+			if len(row) > 256 {
+				if used == 0 {
+					return http.StatusRequestEntityTooLarge, fmt.Errorf("CSV exceeds the 256-column preview limit")
+				}
+				break
+			}
+			if cells+len(row) > 20000 {
+				break
+			}
+			cells += len(row)
 			used = end
 			rows = append(rows, row)
 		}
@@ -91,12 +103,18 @@ var textPreviewHandler = withUser(func(w http.ResponseWriter, r *http.Request, d
 		if last := bytes.LastIndexByte(b, '\n'); last >= 0 {
 			n = last + 1
 		} else {
-			for n > 0 && !utf8.Valid(b[:n]) {
-				n--
+			// Only the final code point can legitimately span a byte window.
+			// Revalidating every prefix of a malformed file is quadratic.
+			start := n - 1
+			for start > 0 && n-start < utf8.UTFMax && !utf8.RuneStart(b[start]) {
+				start--
+			}
+			if !utf8.FullRune(b[start:n]) {
+				n = start
 			}
 		}
 	}
-	if n == 0 && len(b) > 0 {
+	if !utf8.Valid(b[:n]) || (n == 0 && len(b) > 0) {
 		return http.StatusUnsupportedMediaType, nil
 	}
 	b = b[:n]

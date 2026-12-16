@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 )
@@ -69,6 +70,12 @@ type FileVersion struct {
 	UID, GID int
 }
 
+// SameContents compares a regular file before and after ownership and mode
+// changes made by publication. This is a version check, not a content hash.
+func (v FileVersion) SameContents(other FileVersion) bool {
+	return v.Exists && other.Exists && v.Identity == other.Identity && v.Size == other.Size && v.Modified == other.Modified
+}
+
 func Version(fs afero.Fs, name string) (FileVersion, error) {
 	i, _, e := Lstat(fs, name)
 	if os.IsNotExist(e) {
@@ -80,11 +87,17 @@ func Version(fs afero.Fs, name string) (FileVersion, error) {
 	if !i.Mode().IsRegular() {
 		return FileVersion{}, fmt.Errorf("destination must be a regular file: %w", ErrWriteConflict)
 	}
+	return VersionInfo(i), nil
+}
+
+// VersionInfo describes an already resolved regular file, including reads
+// through a guarded symbolic link.
+func VersionInfo(i os.FileInfo) FileVersion {
 	identity := ""
 	if n := statNumber(i, "Ino"); n >= 0 {
 		identity = fmt.Sprintf("%d:%d", statNumber(i, "Dev"), n)
 	}
-	return FileVersion{true, i.Size(), i.ModTime().UnixNano(), uint32(i.Mode() & (os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky)), identity, int(statNumber(i, "Uid")), int(statNumber(i, "Gid"))}, nil
+	return FileVersion{true, i.Size(), i.ModTime().UnixNano(), uint32(i.Mode() & (os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky)), identity, int(statNumber(i, "Uid")), int(statNumber(i, "Gid"))}
 }
 
 var writes = struct {
@@ -95,6 +108,9 @@ var writes = struct {
 func writeKey(fs afero.Fs, name string) string {
 	if base := BasePath(fs); base != nil {
 		name = afero.FullBaseFsPath(base, name)
+		if IsVirtual(fs) {
+			return strings.ToLower(filepath.Clean(name))
+		}
 		parent := filepath.Dir(name)
 		tail := []string{filepath.Base(name)}
 		for {
@@ -266,6 +282,18 @@ func (s *StagedFile) Commit() (os.FileInfo, error) {
 	if current != s.Before {
 		return nil, ErrWriteConflict
 	}
+	staged, e := Version(s.Fs, s.Path)
+	if e != nil {
+		return nil, e
+	}
+	if !staged.Exists {
+		return nil, os.ErrNotExist
+	}
+	if p := policyOf(s.Fs); p != nil && p.Publish != nil {
+		if e = p.Publish(s.Fs, s.Path, s.Destination, current); e != nil {
+			return nil, e
+		}
+	}
 	mode := s.FileMode
 	if current.Exists {
 		mode = os.FileMode(current.Mode)
@@ -279,13 +307,22 @@ func (s *StagedFile) Commit() (os.FileInfo, error) {
 			}
 		}
 	}
+	// Replacing bytes must never give the new contents setuid/setgid.
+	mode &^= os.ModeSetuid | os.ModeSetgid
 	if e = publicationMetadata(s.Fs, s.Path, s.Destination, current.Exists); e != nil {
 		return nil, e
 	}
 	if e = publicationPermissions(s.Fs, s.Path, s.Destination, current.Exists, mode); e != nil {
 		return nil, e
 	}
-	f, e := s.Fs.OpenFile(s.Path, os.O_RDWR, 0600)
+	// Linux permits fsync on a read handle. A write handle can change the
+	// mtime merely by closing (memory filesystems), or fail after chmod 0444.
+	var f afero.File
+	if runtime.GOOS == "linux" || s.Fs.Name() == "MemMapFS" {
+		f, e = s.Fs.Open(s.Path)
+	} else {
+		f, e = s.Fs.OpenFile(s.Path, os.O_RDWR, 0600)
+	}
 	if e != nil {
 		return nil, e
 	}
@@ -315,7 +352,11 @@ func (s *StagedFile) Commit() (os.FileInfo, error) {
 	if e != nil {
 		return nil, e
 	}
-	if latest != current {
+	finalStage, e := Version(s.Fs, s.Path)
+	if e != nil {
+		return nil, e
+	}
+	if latest != current || !staged.SameContents(finalStage) {
 		return nil, ErrWriteConflict
 	}
 	if current.Exists {
@@ -333,6 +374,9 @@ func (s *StagedFile) Commit() (os.FileInfo, error) {
 	return s.Fs.Stat(s.Destination)
 }
 func AtomicWrite(fs afero.Fs, dest string, in io.Reader, mode, dirMode os.FileMode) (os.FileInfo, error) {
+	return AtomicWriteExpected(fs, dest, in, mode, dirMode, nil)
+}
+func AtomicWriteExpected(fs afero.Fs, dest string, in io.Reader, mode, dirMode os.FileMode, expected *FileVersion) (os.FileInfo, error) {
 	b := make([]byte, 16)
 	if _, e := rand.Read(b); e != nil {
 		return nil, e
@@ -342,6 +386,23 @@ func AtomicWrite(fs afero.Fs, dest string, in io.Reader, mode, dirMode os.FileMo
 		return nil, e
 	}
 	defer func() { _ = s.Abort() }()
+	if expected != nil && s.Before != *expected {
+		_ = f.Close()
+		return nil, ErrWriteConflict
+	}
+	if source, ok := in.(interface{ Stat() (os.FileInfo, error) }); ok {
+		if info, e := source.Stat(); e == nil {
+			if e = HintFileSize(fs, s.Path, info.Size()); e != nil {
+				_ = f.Close()
+				return nil, e
+			}
+		}
+	} else if source, ok := in.(interface{ Len() int }); ok {
+		if e = HintFileSize(fs, s.Path, int64(source.Len())); e != nil {
+			_ = f.Close()
+			return nil, e
+		}
+	}
 	_, e = io.Copy(f, in)
 	if e == nil {
 		e = f.Sync()
@@ -354,4 +415,36 @@ func AtomicWrite(fs afero.Fs, dest string, in io.Reader, mode, dirMode os.FileMo
 		return nil, c
 	}
 	return s.Commit()
+}
+
+func publishNew(fs afero.Fs, src, dst string) error {
+	done := func(bool) error { return nil }
+	if p := policyOf(fs); p != nil && p.Move != nil {
+		var e error
+		done, e = p.Move(src, dst)
+		if e != nil {
+			return e
+		}
+	}
+	e := nativePublishNew(fs, src, dst)
+	after := done(e == nil)
+	if e == nil {
+		if s, ok := fs.(*ScopedFs); ok {
+			s.changed(Change{Kind: "rename", Path: dst, Previous: src})
+		}
+		e = after
+	}
+	return e
+}
+
+func WriteReserved(fs afero.Fs, name string) bool {
+	writes.Lock()
+	defer writes.Unlock()
+	key := writeKey(fs, name)
+	for p := range writes.paths {
+		if overlap(p, key) {
+			return true
+		}
+	}
+	return false
 }

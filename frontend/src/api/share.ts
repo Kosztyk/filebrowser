@@ -1,3 +1,4 @@
+import { isWebLink } from "@/utils/url";
 import { waitForJob } from "./jobs";
 import { fetchURL, fetchJSON, removePrefix, createURL } from "./utils";
 
@@ -144,6 +145,7 @@ export async function create(
 }
 
 export function getShareURL(share: Share) {
-  if (share.url) return share.url;
+  if (share.url) return isWebLink(share.url) ? share.url : "";
+  if (!share.hash || share.externalService === "erugo") return "";
   return createURL("share/" + share.hash, {});
 }

@@ -489,26 +489,13 @@ const linkSelected = () => {
     : "";
 };
 
-const copyToClipboard = (text: string) => {
-  copy({ text }).then(
-    () => {
-      // clipboard successfully set
-      $showSuccess(t("success.linkCopied"));
-    },
-    () => {
-      // clipboard write failed
-      copy({ text }, { permission: true }).then(
-        () => {
-          // clipboard successfully set
-          $showSuccess(t("success.linkCopied"));
-        },
-        (e) => {
-          // clipboard write failed
-          $showError(e);
-        }
-      );
-    }
-  );
+const copyToClipboard = async (text: string) => {
+  try {
+    await copy({ text });
+    $showSuccess(t("success.linkCopied"));
+  } catch (error) {
+    $showError(error as Error);
+  }
 };
 
 onMounted(async () => {

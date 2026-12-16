@@ -62,8 +62,8 @@ dockers:
     goos: linux
     goarch: amd64
     image_templates:
-      - "filebrowser/filebrowser:{{ .Tag }}-amd64"
-      - "filebrowser/filebrowser:v{{ .Major }}-amd64"
+      - "{{ .Env.FB_DOCKER_IMAGE }}:{{ .Tag }}-amd64"
+      - "{{ .Env.FB_DOCKER_IMAGE }}:v{{ .Major }}-amd64"
     extra_files:
       - docker
   - dockerfile: Dockerfile
@@ -79,8 +79,8 @@ dockers:
     goos: linux
     goarch: arm64
     image_templates:
-      - "filebrowser/filebrowser:{{ .Tag }}-arm64"
-      - "filebrowser/filebrowser:v{{ .Major }}-arm64"
+      - "{{ .Env.FB_DOCKER_IMAGE }}:{{ .Tag }}-arm64"
+      - "{{ .Env.FB_DOCKER_IMAGE }}:v{{ .Major }}-arm64"
     extra_files:
       - docker
   - dockerfile: Dockerfile
@@ -97,8 +97,8 @@ dockers:
     goarch: arm
     goarm: "6"
     image_templates:
-      - "filebrowser/filebrowser:{{ .Tag }}-armv6"
-      - "filebrowser/filebrowser:v{{ .Major }}-armv6"
+      - "{{ .Env.FB_DOCKER_IMAGE }}:{{ .Tag }}-armv6"
+      - "{{ .Env.FB_DOCKER_IMAGE }}:v{{ .Major }}-armv6"
     extra_files:
       - docker
   - dockerfile: Dockerfile
@@ -115,8 +115,8 @@ dockers:
     goarch: arm
     goarm: "7"
     image_templates:
-      - "filebrowser/filebrowser:{{ .Tag }}-armv7"
-      - "filebrowser/filebrowser:v{{ .Major }}-armv7"
+      - "{{ .Env.FB_DOCKER_IMAGE }}:{{ .Tag }}-armv7"
+      - "{{ .Env.FB_DOCKER_IMAGE }}:v{{ .Major }}-armv7"
     extra_files:
       - docker
 
@@ -134,8 +134,8 @@ dockers:
     goos: linux
     goarch: amd64
     image_templates:
-      - "filebrowser/filebrowser:{{ .Tag }}-amd64-s6"
-      - "filebrowser/filebrowser:v{{ .Major }}-amd64-s6"
+      - "{{ .Env.FB_DOCKER_IMAGE }}:{{ .Tag }}-amd64-s6"
+      - "{{ .Env.FB_DOCKER_IMAGE }}:v{{ .Major }}-amd64-s6"
     extra_files:
       - docker
   - dockerfile: Dockerfile.s6
@@ -151,54 +151,37 @@ dockers:
     goos: linux
     goarch: arm64
     image_templates:
-      - "filebrowser/filebrowser:{{ .Tag }}-arm64-s6"
-      - "filebrowser/filebrowser:v{{ .Major }}-arm64-s6"
+      - "{{ .Env.FB_DOCKER_IMAGE }}:{{ .Tag }}-arm64-s6"
+      - "{{ .Env.FB_DOCKER_IMAGE }}:v{{ .Major }}-arm64-s6"
     extra_files:
       - docker
 
 docker_manifests:
-  - name_template: "filebrowser/filebrowser:latest"
+  - name_template: "{{ .Env.FB_DOCKER_IMAGE }}:latest"
     image_templates:
-      - "filebrowser/filebrowser:{{ .Tag }}-amd64"
-      - "filebrowser/filebrowser:{{ .Tag }}-arm64"
-      - "filebrowser/filebrowser:{{ .Tag }}-armv7"
-  - name_template: "filebrowser/filebrowser:{{ .Tag }}"
+      - "{{ .Env.FB_DOCKER_IMAGE }}:{{ .Tag }}-amd64"
+      - "{{ .Env.FB_DOCKER_IMAGE }}:{{ .Tag }}-arm64"
+      - "{{ .Env.FB_DOCKER_IMAGE }}:{{ .Tag }}-armv7"
+  - name_template: "{{ .Env.FB_DOCKER_IMAGE }}:{{ .Tag }}"
     image_templates:
-      - "filebrowser/filebrowser:{{ .Tag }}-amd64"
-      - "filebrowser/filebrowser:{{ .Tag }}-arm64"
-      - "filebrowser/filebrowser:{{ .Tag }}-armv7"
-  - name_template: "filebrowser/filebrowser:v{{ .Major }}"
+      - "{{ .Env.FB_DOCKER_IMAGE }}:{{ .Tag }}-amd64"
+      - "{{ .Env.FB_DOCKER_IMAGE }}:{{ .Tag }}-arm64"
+      - "{{ .Env.FB_DOCKER_IMAGE }}:{{ .Tag }}-armv7"
+  - name_template: "{{ .Env.FB_DOCKER_IMAGE }}:v{{ .Major }}"
     image_templates:
-      - "filebrowser/filebrowser:v{{ .Major }}-amd64"
-      - "filebrowser/filebrowser:v{{ .Major }}-arm64"
-      - "filebrowser/filebrowser:v{{ .Major }}-armv7"
+      - "{{ .Env.FB_DOCKER_IMAGE }}:v{{ .Major }}-amd64"
+      - "{{ .Env.FB_DOCKER_IMAGE }}:v{{ .Major }}-arm64"
+      - "{{ .Env.FB_DOCKER_IMAGE }}:v{{ .Major }}-armv7"
   ## s6 image manifests
-  - name_template: "filebrowser/filebrowser:s6"
+  - name_template: "{{ .Env.FB_DOCKER_IMAGE }}:s6"
     image_templates:
-      - "filebrowser/filebrowser:{{ .Tag }}-amd64-s6"
-      - "filebrowser/filebrowser:{{ .Tag }}-arm64-s6"
-  - name_template: "filebrowser/filebrowser:{{ .Tag }}-s6"
+      - "{{ .Env.FB_DOCKER_IMAGE }}:{{ .Tag }}-amd64-s6"
+      - "{{ .Env.FB_DOCKER_IMAGE }}:{{ .Tag }}-arm64-s6"
+  - name_template: "{{ .Env.FB_DOCKER_IMAGE }}:{{ .Tag }}-s6"
     image_templates:
-      - "filebrowser/filebrowser:{{ .Tag }}-amd64-s6"
-      - "filebrowser/filebrowser:{{ .Tag }}-arm64-s6"
-  - name_template: "filebrowser/filebrowser:v{{ .Major }}-s6"
+      - "{{ .Env.FB_DOCKER_IMAGE }}:{{ .Tag }}-amd64-s6"
+      - "{{ .Env.FB_DOCKER_IMAGE }}:{{ .Tag }}-arm64-s6"
+  - name_template: "{{ .Env.FB_DOCKER_IMAGE }}:v{{ .Major }}-s6"
     image_templates:
-      - "filebrowser/filebrowser:v{{ .Major }}-amd64-s6"
-      - "filebrowser/filebrowser:v{{ .Major }}-arm64-s6"
-
-homebrew_casks:
-  - name: filebrowser
-    repository:
-      owner: filebrowser
-      name: homebrew-tap
-    commit_author:
-      name: FileBrowser Robot
-      email: robot@filebrowser.org
-    homepage: https://github.com/filebrowser/filebrowser
-    description: File Browser is a create-your-own-cloud-kind of software where you can install it on a server, direct it to a path and then access your files through a nice web interface
-    hooks:
-      post:
-        install_steps: |
-          on_macos do
-            run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{ .StagedPath }}/filebrowser"]
-          end
+      - "{{ .Env.FB_DOCKER_IMAGE }}:v{{ .Major }}-amd64-s6"
+      - "{{ .Env.FB_DOCKER_IMAGE }}:v{{ .Major }}-arm64-s6"

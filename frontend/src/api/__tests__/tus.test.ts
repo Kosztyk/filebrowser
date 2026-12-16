@@ -5,7 +5,10 @@ const m = vi.hoisted(() => ({
   instances: [] as Array<{ options: Record<string, any>; url: string }>,
   json: vi.fn(),
   fetch: vi.fn(),
-  renew: vi.fn(),
+  hash: vi.fn(),
+  previous: vi.fn(),
+  resume: vi.fn(),
+  start: vi.fn(),
 }));
 vi.mock("@/utils/constants", () => ({
   baseURL: "/fb",
@@ -14,10 +17,7 @@ vi.mock("@/utils/constants", () => ({
   tusSettings: { chunkSize: 5, retryCount: 2 },
 }));
 vi.mock("@/stores/auth", () => ({ useAuthStore: () => m.auth }));
-vi.mock("@/utils/auth", () => ({ renew: m.renew }));
-vi.mock("jwt-decode", () => ({
-  jwtDecode: () => ({ exp: Date.now() / 1000 + 3600 }),
-}));
+vi.mock("@/utils/auth", () => ({ ensureFreshToken: async () => m.auth.jwt }));
 vi.mock("@/api/utils", () => ({
   fetchJSON: m.json,
   fetchURL: m.fetch,
@@ -31,6 +31,10 @@ vi.mock("@/api/utils", () => ({
     }
   },
 }));
+vi.mock("@/utils/fileHash", async (original) => ({
+  ...(await original<typeof import("@/utils/fileHash")>()),
+  fileHash: m.hash,
+}));
 vi.mock("tus-js-client", () => ({
   isSupported: true,
   Upload: class {
@@ -42,11 +46,11 @@ vi.mock("tus-js-client", () => ({
       m.instances.push(this);
     }
     async abort() {}
-    start() {}
+    start = m.start;
     async findPreviousUploads() {
-      return [];
+      return m.previous() ?? [];
     }
-    resumeFromPreviousUpload() {}
+    resumeFromPreviousUpload = m.resume;
   },
   DetailedError: class extends Error {},
 }));
@@ -87,6 +91,36 @@ describe("durable upload controls", () => {
     ])
       expect(sessionID(value)).toBeUndefined();
   });
+  it.each(["ready", "cancelled", "expired", "missing"])(
+    "ignores an obsolete automatic %s session",
+    async (status) => {
+      m.previous.mockReturnValueOnce([{ uploadUrl: `/fb/api/uploads/${id}` }]);
+      if (status === "missing")
+        m.json.mockRejectedValueOnce(new StatusError("gone", 404));
+      else m.json.mockResolvedValueOnce({ ...info(status), path: "/test" });
+      const p = upload("/files/test", new File(["hello"], "test")).catch(
+        () => {}
+      );
+      await vi.waitFor(() => expect(m.start).toHaveBeenCalledOnce());
+      expect(m.resume).not.toHaveBeenCalled();
+      detachAll();
+      await p;
+    }
+  );
+  it("never silently restarts an explicitly selected expired upload", async () => {
+    m.json.mockRejectedValueOnce(new StatusError("expired", 410));
+    await expect(
+      upload(
+        "/files/test",
+        new File(["hello"], "test"),
+        false,
+        undefined,
+        "key",
+        id
+      )
+    ).rejects.toThrow("expired");
+    expect(m.start).not.toHaveBeenCalled();
+  });
   it("uses current credentials for every request", async () => {
     const pending = upload(
         "/files/test",
@@ -97,8 +131,18 @@ describe("durable upload controls", () => {
       ).catch(() => {}),
       i = m.instances[0],
       setHeader = vi.fn();
+    const retry = (status: number) =>
+      i.options.onShouldRetry({
+        originalResponse: { getStatus: () => status },
+      });
+    expect(retry(429)).toBe(true);
+    expect(retry(507)).toBe(false);
     m.auth.jwt = "new";
-    await i.options.onBeforeRequest({ getURL: () => i.url, setHeader });
+    await i.options.onBeforeRequest({
+      getURL: () => i.url,
+      getMethod: () => "PATCH",
+      setHeader,
+    });
     expect(setHeader).toHaveBeenCalledWith("X-Auth", "new");
     setHeader.mockClear();
     await expect(
@@ -107,9 +151,39 @@ describe("durable upload controls", () => {
         setHeader,
       })
     ).rejects.toThrow(/credentials/);
+    m.auth.user.id = 2;
+    await expect(
+      i.options.onBeforeRequest({
+        getURL: () => i.url,
+        setHeader,
+      })
+    ).rejects.toThrow(/owner changed/);
     expect(setHeader).not.toHaveBeenCalled();
     detachAll();
     await pending;
+  });
+  it("checks the saved prefix when the library has not initialized its URL", async () => {
+    m.json.mockResolvedValue({
+      ...info("paused"),
+      offset: 2,
+      prefixSha256: "original",
+    });
+    m.hash.mockResolvedValue("different");
+    const pending = upload(
+      "/files/test",
+      new File(["hello"], "test"),
+      false,
+      undefined,
+      "reselect",
+      id
+    );
+    m.instances[0].url = "";
+    await expect(pending).rejects.toThrow(/differs/);
+    expect(m.hash).toHaveBeenCalled();
+    expect(m.json).not.toHaveBeenCalledWith(
+      expect.stringContaining("/resume"),
+      expect.anything()
+    );
   });
   it("scopes fingerprints to account and destination", async () => {
     const file = new File(["hello"], "test", { lastModified: 123 }),
@@ -153,6 +227,31 @@ describe("durable upload controls", () => {
     m.json.mockResolvedValue(info("ready"));
     expect((await cancel("key", id))?.status).toBe("ready");
     await assertion;
+  });
+  it("stops polling when quarantine capacity rejects the upload", async () => {
+    m.json.mockResolvedValueOnce({
+      ...info("rejected"),
+      canRetry: false,
+      message: "Rejected by scanner",
+    });
+    await expect(waitForPublication(id, vi.fn())).rejects.toMatchObject({
+      info: { status: "rejected", canRetry: false },
+    });
+    expect(m.json).toHaveBeenCalledTimes(1);
+  });
+  it("refuses an unverified nonempty saved prefix", async () => {
+    m.json.mockResolvedValueOnce({ ...info("paused"), offset: 2 });
+    await expect(
+      upload(
+        "/files/test",
+        new File(["hello"], "test"),
+        false,
+        undefined,
+        "key",
+        id
+      )
+    ).rejects.toThrow(/could not verify/);
+    expect(m.json).toHaveBeenCalledTimes(1);
   });
   it("keeps scanning distinct from ready and unknown results", async () => {
     vi.useFakeTimers();

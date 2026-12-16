@@ -20,7 +20,8 @@
       />
     </main>
     <prompts></prompts>
-    <upload-files></upload-files><BackgroundJobs />
+    <upload-files v-if="route.name !== 'Workspace'"></upload-files
+    ><BackgroundJobs v-if="route.name !== 'Workspace'" />
   </div>
 </template>
 

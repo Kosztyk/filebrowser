@@ -5,13 +5,15 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"github.com/spf13/afero"
 	"io"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
+
+	"github.com/spf13/afero"
 )
 
 // Versions live beside the file on the same filesystem, behind the existing
@@ -34,7 +36,58 @@ func historyPrefix(dest string) string {
 func historyDir(dest string) string {
 	return filepath.Join(filepath.Dir(dest), StagingDirectory, "history")
 }
+
+// ReadVersionMetadata checks the private metadata and data as a pair before
+// listing, serving or removing them. No path is taken from the JSON.
+func ReadVersionMetadata(fs afero.Fs, path string) (PreviousVersion, error) {
+	const maxMetadata = 16 << 10
+	var v PreviousVersion
+	dir := filepath.Dir(path)
+	prefix, suffix, ok := strings.Cut(filepath.Base(path), "-")
+	if !ok || len(prefix) != 32 || !strings.HasSuffix(suffix, ".json") ||
+		filepath.Base(dir) != "history" || filepath.Base(filepath.Dir(dir)) != StagingDirectory {
+		return v, os.ErrInvalid
+	}
+	if _, e := hex.DecodeString(prefix); e != nil {
+		return v, os.ErrInvalid
+	}
+	id := strings.TrimSuffix(suffix, ".json")
+	if n, e := strconv.ParseInt(id, 10, 64); e != nil || n <= 0 || strconv.FormatInt(n, 10) != id {
+		return v, os.ErrInvalid
+	}
+	i, _, e := Lstat(fs, path)
+	if e != nil {
+		return v, e
+	}
+	if !i.Mode().IsRegular() || i.Size() > maxMetadata {
+		return v, os.ErrInvalid
+	}
+	f, e := fs.Open(path)
+	if e != nil {
+		return v, e
+	}
+	defer f.Close()
+	b, e := io.ReadAll(io.LimitReader(f, maxMetadata+1))
+	if e != nil {
+		return v, e
+	}
+	if len(b) > maxMetadata || json.Unmarshal(b, &v) != nil || v.ID != id ||
+		v.Created.IsZero() || !v.Version.Exists || v.Size < 0 || v.Size != v.Version.Size {
+		return PreviousVersion{}, os.ErrInvalid
+	}
+	v.Path = strings.TrimSuffix(path, ".json") + ".data"
+	i, _, e = Lstat(fs, v.Path)
+	if e != nil {
+		return PreviousVersion{}, e
+	}
+	if !i.Mode().IsRegular() || i.Size() != v.Size {
+		return PreviousVersion{}, ErrWriteConflict
+	}
+	return v, nil
+}
+
 func ListVersions(fs afero.Fs, dest string) ([]PreviousVersion, error) {
+	policy := historyPolicy(fs)
 	fs = InternalFs(fs)
 	dir := historyDir(dest)
 	infos, e := afero.ReadDir(fs, dir)
@@ -45,22 +98,19 @@ func ListVersions(fs afero.Fs, dest string) ([]PreviousVersion, error) {
 		return nil, e
 	}
 	out := []PreviousVersion{}
+	prefix := historyPrefix(dest)
 	for _, i := range infos {
-		if !strings.HasPrefix(i.Name(), historyPrefix(dest)) || !strings.HasSuffix(i.Name(), ".json") {
+		if !strings.HasPrefix(i.Name(), prefix) || !strings.HasSuffix(i.Name(), ".json") {
 			continue
 		}
-		b, e := afero.ReadFile(fs, filepath.Join(dir, i.Name()))
+		v, e := ReadVersionMetadata(fs, filepath.Join(dir, i.Name()))
+		if os.IsNotExist(e) {
+			continue
+		}
 		if e != nil {
 			return nil, e
 		}
-		var v PreviousVersion
-		if e = json.Unmarshal(b, &v); e != nil {
-			return nil, e
-		}
-		v.Path = filepath.Join(dir, strings.TrimSuffix(i.Name(), ".json")+".data")
-		if time.Since(v.Created) > 7*24*time.Hour {
-			_ = fs.Remove(v.Path)
-			_ = fs.Remove(filepath.Join(dir, i.Name()))
+		if time.Since(v.Created) > time.Duration(policy.Days)*24*time.Hour {
 			continue
 		}
 		out = append(out, v)
@@ -72,6 +122,12 @@ func snapshotPrevious(fs afero.Fs, dest string, current FileVersion) error {
 	if !current.Exists {
 		return nil
 	}
+	if p := policyOf(fs); p != nil && p.Read != nil {
+		if e := p.Read(dest); e != nil {
+			return e
+		}
+	}
+	policy := historyPolicy(fs)
 	fs = InternalFs(fs)
 	dir := historyDir(dest)
 	if i, _, e := Lstat(fs, dir); e == nil && (!i.IsDir() || i.Mode()&os.ModeSymlink != 0) {
@@ -89,26 +145,19 @@ func snapshotPrevious(fs afero.Fs, dest string, current FileVersion) error {
 	if e != nil {
 		return e
 	}
-	for n, v := range versions {
-		if n >= 4 || time.Since(v.Created) > 7*24*time.Hour {
-			if e = fs.Remove(v.Path); e != nil && !os.IsNotExist(e) {
-				return e
-			}
-			if e = fs.Remove(strings.TrimSuffix(v.Path, ".data") + ".json"); e != nil && !os.IsNotExist(e) {
-				return e
-			}
-		}
-	}
 	infos, e := afero.ReadDir(fs, dir)
 	if e != nil {
 		return e
 	}
 	used := int64(0)
 	for _, i := range infos {
+		if i.Size() < 0 || i.Size() > policy.Bytes-used {
+			return ErrCapacity
+		}
 		used += i.Size()
 	}
-	if current.Size > historyBudget-used {
-		return fmt.Errorf("previous-version capacity reached (%d bytes); remove old versions before replacing this file", historyBudget)
+	if current.Size > policy.Bytes-used {
+		return fmt.Errorf("previous-version capacity reached (%d bytes); remove old versions before replacing this file", policy.Bytes)
 	}
 	id := fmt.Sprintf("%d", time.Now().UnixNano())
 	name := filepath.Join(dir, historyPrefix(dest)+id)
@@ -122,13 +171,19 @@ func snapshotPrevious(fs afero.Fs, dest string, current FileVersion) error {
 		return e
 	}
 	ok := false
+	createdMetadata := false
 	defer func() {
 		_ = out.Close()
 		if !ok {
 			_ = fs.Remove(name + ".data")
-			_ = fs.Remove(name + ".json")
+			if createdMetadata {
+				_ = fs.Remove(name + ".json")
+			}
 		}
 	}()
+	if e = HintFileSize(fs, name+".data", current.Size); e != nil {
+		return e
+	}
 	n, e := io.Copy(out, src)
 	if e != nil {
 		return e
@@ -151,6 +206,7 @@ func snapshotPrevious(fs afero.Fs, dest string, current FileVersion) error {
 	if e != nil {
 		return e
 	}
+	createdMetadata = true
 	_, e = meta.Write(b)
 	if e == nil {
 		e = meta.Sync()
@@ -167,5 +223,77 @@ func snapshotPrevious(fs afero.Fs, dest string, current FileVersion) error {
 	}
 	syncPublicationDirectory(fs, dir)
 	ok = true
+	// Never evict the last usable snapshot before a replacement has been synced.
+	for n, v := range versions {
+		if n >= policy.Versions-1 {
+			if e = fs.Remove(v.Path); e != nil && !os.IsNotExist(e) {
+				return e
+			}
+			if e = fs.Remove(strings.TrimSuffix(v.Path, ".data") + ".json"); e != nil && !os.IsNotExist(e) {
+				return e
+			}
+		}
+	}
 	return nil
+}
+
+// HistoryMoves records exact names before a namespace rename. Replaying these
+// moves is idempotent, so a rename interrupted between content and metadata can
+// finish after restart without detaching previous versions from their file.
+func HistoryMoves(fs afero.Fs, source, destination string) ([][2]string, error) {
+	fs = InternalFs(fs)
+	info, e := fs.Stat(source)
+	if e != nil || info.IsDir() {
+		return nil, e
+	}
+	entries, e := afero.ReadDir(fs, historyDir(source))
+	if os.IsNotExist(e) {
+		return nil, nil
+	}
+	if e != nil {
+		return nil, e
+	}
+	var out [][2]string
+	for _, i := range entries {
+		if !strings.HasPrefix(i.Name(), historyPrefix(source)) {
+			continue
+		}
+		suffix := strings.TrimPrefix(i.Name(), historyPrefix(source))
+		if !strings.HasSuffix(suffix, ".data") && !strings.HasSuffix(suffix, ".json") {
+			continue
+		}
+		from := filepath.Join(historyDir(source), i.Name())
+		to := filepath.Join(historyDir(destination), historyPrefix(destination)+suffix)
+		if from != to {
+			out = append(out, [2]string{from, to})
+		}
+	}
+	return out, nil
+}
+func ReplayHistoryMoves(fs afero.Fs, moves [][2]string) error {
+	fs = WithoutPolicy(InternalFs(fs))
+	for _, p := range moves {
+		if _, e := fs.Stat(p[0]); os.IsNotExist(e) {
+			if _, e = fs.Stat(p[1]); e != nil {
+				return e
+			}
+			continue
+		} else if e != nil {
+			return e
+		}
+		if e := fs.MkdirAll(filepath.Dir(p[1]), 0700); e != nil {
+			return e
+		}
+		if e := fs.Rename(p[0], p[1]); e != nil {
+			return e
+		}
+	}
+	return nil
+}
+func Snapshot(fs afero.Fs, path string) error {
+	v, e := Version(fs, path)
+	if e != nil {
+		return e
+	}
+	return snapshotPrevious(fs, path, v)
 }

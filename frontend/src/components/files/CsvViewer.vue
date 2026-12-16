@@ -54,6 +54,10 @@
         </DropdownModal>
       </div>
     </div>
+    <p v-if="parsed.truncated" role="status">
+      Showing the first {{ parsed.rows.length }} rows. Download the file to view
+      all records.
+    </p>
     <div v-if="displayError" class="csv-error">
       <i class="material-icons">error</i>
       <p>{{ displayError }}</p>
@@ -93,7 +97,7 @@
 
 <script setup lang="ts">
 import { computed, ref, watch, watchEffect } from "vue";
-import { parse } from "csv-parse/browser/esm";
+import { csvPreview } from "@/utils/csvPreview";
 import { useI18n } from "vue-i18n";
 import { availableEncodings, decode } from "@/utils/encodings";
 import DropdownModal from "../DropdownModal.vue";
@@ -102,12 +106,9 @@ const { t } = useI18n({});
 
 interface Props {
   content: ArrayBuffer | string;
-  error?: string;
 }
 
-const props = withDefaults(defineProps<Props>(), {
-  error: "",
-});
+const props = defineProps<Props>();
 
 const isEncondingDropdownOpen = ref(false);
 
@@ -123,7 +124,10 @@ const columnSeparator = ref([",", ";"]);
 
 const selectedEncoding = ref("utf-8");
 
-const parsed = ref<CsvData>({ headers: [], rows: [] });
+const parsed = ref<CsvData & { truncated?: boolean }>({
+  headers: [],
+  rows: [],
+});
 
 const displayError = ref<string | null>(null);
 
@@ -132,33 +136,16 @@ const isEncodedContent = computed(() => {
 });
 
 watchEffect(() => {
-  if (props.content !== "" && columnSeparator.value.length > 0) {
-    const content = isEncodedContent.value
-      ? decode(props.content as ArrayBuffer, selectedEncoding.value)
-      : props.content;
-    parse(
-      content as string,
-      {
-        delimiter: columnSeparator.value,
-        skip_empty_lines: true,
-        relax_column_count: true,
-      },
-      (error, output) => {
-        if (error) {
-          console.error("Failed to parse CSV:", error);
-          parsed.value = { headers: [], rows: [] };
-          displayError.value = t("files.csvLoadFailed", {
-            error: error.toString(),
-          });
-        } else {
-          parsed.value = {
-            headers: output[0],
-            rows: output.slice(1),
-          };
-          displayError.value = null;
-        }
-      }
-    );
+  try {
+    const content =
+      typeof props.content === "string"
+        ? props.content
+        : decode(props.content, selectedEncoding.value);
+    parsed.value = csvPreview(content, columnSeparator.value);
+    displayError.value = null;
+  } catch (error) {
+    parsed.value = { headers: [], rows: [] };
+    displayError.value = t("files.csvLoadFailed", { error: String(error) });
   }
 });
 

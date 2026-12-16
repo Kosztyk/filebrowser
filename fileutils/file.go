@@ -2,6 +2,7 @@ package fileutils
 
 import (
 	"io/fs"
+	"os"
 	"path"
 
 	"github.com/filebrowser/filebrowser/v2/files"
@@ -35,7 +36,14 @@ func MoveFile(afs afero.Fs, src, dst string, fileMode, dirMode fs.FileMode) erro
 // CopyFile copies a file from source to dest and returns
 // an error if any.
 func CopyFile(afs afero.Fs, source, dest string, _, dirMode fs.FileMode) error {
-	// Open the source file.
+	// Do not open a FIFO or device as a regular stream.
+	sourceInfo, err := afs.Stat(source)
+	if err != nil {
+		return err
+	}
+	if !sourceInfo.Mode().IsRegular() {
+		return os.ErrInvalid
+	}
 	src, err := afs.Open(source)
 	if err != nil {
 		return err
@@ -45,6 +53,9 @@ func CopyFile(afs afero.Fs, source, dest string, _, dirMode fs.FileMode) error {
 	info, err := src.Stat()
 	if err != nil {
 		return err
+	}
+	if !info.Mode().IsRegular() {
+		return os.ErrInvalid
 	}
 	_, err = files.AtomicWrite(afs, dest, src, info.Mode().Perm(), dirMode)
 	return err

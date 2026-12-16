@@ -24,25 +24,18 @@ func convertClient(cfg settings.ConvertX, timeout time.Duration) *http.Client {
 	transport.DialContext = (&net.Dialer{Timeout: phaseTimeout(cfg.ConnectTimeout, 15*time.Second), KeepAlive: 30 * time.Second}).DialContext
 	transport.TLSHandshakeTimeout = phaseTimeout(cfg.ConnectTimeout, 15*time.Second)
 	transport.ResponseHeaderTimeout = phaseTimeout(cfg.Timeout, 2*time.Minute)
-	return &http.Client{Transport: transport, Timeout: timeout, CheckRedirect: func(req *http.Request, via []*http.Request) error {
-		if len(via) >= 5 {
-			return errors.New("too many redirects")
-		}
-		if len(via) > 0 && (req.URL.Scheme != via[0].URL.Scheme || req.URL.Host != via[0].URL.Host) {
-			return errors.New("cross-origin ConvertX redirect rejected")
-		}
-		return nil
-	}}
+	return &http.Client{Transport: transport, Timeout: timeout, CheckRedirect: integrationRedirect}
 }
 func (f *featureRuntime) convert(ctx context.Context, j *Job, d *data, p *convertXConvertPlan) error {
 	cfg := d.settings.ConvertX
 	submit := j.Upstream
 	if submit == nil {
-		if e := f.phase(j, "submitting"); e != nil {
-			return e
-		}
 		file, e := d.user.Fs.Open(p.Source)
 		if e != nil {
+			return e
+		}
+		if e = f.phase(j, "submitting"); e != nil {
+			_ = file.Close()
 			return e
 		}
 		upload, cancel := context.WithTimeout(ctx, phaseTimeout(cfg.UploadTimeout, 2*time.Hour))
@@ -53,7 +46,16 @@ func (f *featureRuntime) convert(ctx context.Context, j *Job, d *data, p *conver
 			return e
 		}
 		j.Upstream = submit
-		if e = f.change(j.ID, func(c *Job) error { c.Upstream = submit; c.Phase = "processing"; return nil }); e != nil {
+		if e = f.change(j.ID, func(c *Job) error {
+			c.Upstream = submit
+			if c.State == "running" {
+				c.Phase = "processing"
+			} else if c.State == "needs_review" {
+				c.State = "cancelled"
+				c.Message = "Cancelled locally. ConvertX accepted the submission."
+			}
+			return nil
+		}); e != nil {
 			return e
 		}
 	}
@@ -75,7 +77,9 @@ func (f *featureRuntime) convert(ctx context.Context, j *Job, d *data, p *conver
 	if e != nil {
 		return e
 	}
-	download, e := downloadConvertXOutput(downloadCtx, convertClient(cfg, 0), cfg.APIKey, base, output)
+	client := convertClient(cfg, 0)
+	defer client.CloseIdleConnections()
+	download, e := downloadConvertXOutput(downloadCtx, client, cfg.APIKey, base, output)
 	if e != nil {
 		return e
 	}
@@ -129,7 +133,7 @@ func sameConvertOrigin(base, target string) (string, error) {
 		return "", e
 	}
 	u = b.ResolveReference(u)
-	if u.Host != b.Host || u.Scheme != b.Scheme || u.User != nil {
+	if !sameURLOrigin(base, u.String()) || u.User != nil || u.Fragment != "" {
 		return "", errors.New("ConvertX output URL must belong to its configured origin")
 	}
 	return u.String(), nil

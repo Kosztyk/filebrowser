@@ -284,6 +284,12 @@
               v-model.trim="settings.collabora.wopiSecret"
               id="collabora-wopi-secret"
             />
+            <span
+              class="small"
+              v-if="settings.collabora.wopiSecret === '********'"
+              >Stored on the server. Leave unchanged to keep it, enter a
+              replacement, or clear this field to remove it.</span
+            >
           </p>
 
           <p>
@@ -374,6 +380,11 @@
               v-model.trim="settings.convertx.apiKey"
               id="convertx-api-key"
             />
+            <span class="small" v-if="settings.convertx.apiKey === '********'"
+              >Stored on the server. Leave unchanged to keep it, enter a
+              replacement, or clear this field to remove it. Re-enter the key if
+              you change the endpoint.</span
+            >
             <span class="small">{{ t("settings.convertxAPIKeyHelp") }}</span>
           </p>
 
@@ -439,6 +450,11 @@
               v-model.trim="settings.erugo.apiKey"
               id="erugo-api-key"
             />
+            <span class="small" v-if="settings.erugo.apiKey === '********'"
+              >Stored on the server. Leave unchanged to keep it, enter a
+              replacement, or clear this field to remove it. Re-enter the key if
+              you change the endpoint.</span
+            >
             <span class="small">{{ t("settings.erugoAPIKeyHelp") }}</span>
           </p>
 

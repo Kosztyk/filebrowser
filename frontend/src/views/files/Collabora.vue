@@ -42,7 +42,7 @@
       :src="editorUrl"
       allow="clipboard-read; clipboard-write; fullscreen"
       ref="collaboraFrame"
-      referrerpolicy="no-referrer-when-downgrade"
+      referrerpolicy="no-referrer"
     ></iframe>
 
     <div v-else class="info">
@@ -60,7 +60,7 @@ import { useRoute, useRouter } from "vue-router";
 import { useI18n } from "vue-i18n";
 
 import { collabora, files as api } from "@/api";
-import url from "@/utils/url";
+import url, { isWebLink } from "@/utils/url";
 import { useFileStore } from "@/stores/file";
 import { useLayoutStore } from "@/stores/layout";
 import HeaderBar from "@/components/header/HeaderBar.vue";
@@ -91,6 +91,7 @@ const loadEditor = async () => {
 
   try {
     const response = await collabora.openPath(fileStore.req.path);
+    if (!isWebLink(response.url)) throw new Error("Invalid office editor link");
     title.value = response.name;
     editorUrl.value = response.url;
   } catch (error) {

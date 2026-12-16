@@ -25,9 +25,11 @@ import (
 
 	"github.com/filebrowser/filebrowser/v2/auth"
 	"github.com/filebrowser/filebrowser/v2/diskcache"
+	"github.com/filebrowser/filebrowser/v2/files"
 	"github.com/filebrowser/filebrowser/v2/frontend"
 	fbhttp "github.com/filebrowser/filebrowser/v2/http"
 	"github.com/filebrowser/filebrowser/v2/img"
+	"github.com/filebrowser/filebrowser/v2/objectstore"
 	"github.com/filebrowser/filebrowser/v2/settings"
 	"github.com/filebrowser/filebrowser/v2/storage"
 	"github.com/filebrowser/filebrowser/v2/users"
@@ -90,7 +92,7 @@ func init() {
 	flags.String("password", "", "hashed password for the first user when using quick setup")
 	flags.Uint32("socketPerm", 0666, "unix socket file permissions")
 	flags.String("cacheDir", "", "file cache directory (disabled if empty)")
-	flags.String("redisCacheUrl", "", "redis cache URL (for multi-instance deployments), e.g. redis://user:pass@host:port")
+	flags.String("redisCacheUrl", "", "deprecated, ignored. Transfers use the local single-writer journal")
 	flags.Int("imageProcessors", 4, "image processors count")
 	addServerFlags(flags)
 }
@@ -210,6 +212,34 @@ user created with the credentials from options "username" and "password".`,
 		if err != nil {
 			return err
 		}
+		appSettings, err := st.Storage.Settings.Get()
+		if err != nil {
+			return err
+		}
+		if appSettings.ObjectStorage.Enabled {
+			if server.EnableExec || server.FollowExternalSymlinks {
+				return errors.New("object storage requires disableExec=true and followExternalSymlinks=false")
+			}
+			if e := objectstore.ValidateMountRoot(server.Root); e != nil {
+				return e
+			}
+			backend, e := objectstore.Open(context.Background(), appSettings.ObjectStorage, databasePath+".objects.db", server.Root)
+			if e != nil {
+				return fmt.Errorf("initialize object backend: %w", e)
+			}
+			defer backend.Close()
+			unregister := files.RegisterBackend(server.Root, backend)
+			defer unregister()
+			all, e := st.Storage.Users.Gets(server.Root, false)
+			if e != nil {
+				return e
+			}
+			for _, u := range all {
+				if e := u.Fs.MkdirAll("/", 0700); e != nil {
+					return e
+				}
+			}
+		}
 		uploadCache, err := fbhttp.NewUploadManager(databasePath+".uploads.db", st.Storage, server, false)
 		if err != nil {
 			return fmt.Errorf("initialize upload journal: %w", err)
@@ -268,7 +298,8 @@ user created with the credentials from options "username" and "password".`,
 		log.Println("Listening on", listener.Addr().String())
 		srv := &http.Server{
 			Handler:           handler,
-			ReadHeaderTimeout: 60 * time.Second,
+			ReadHeaderTimeout: 15 * time.Second,
+			IdleTimeout:       2 * time.Minute,
 		}
 
 		go func() {

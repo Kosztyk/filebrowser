@@ -12,7 +12,10 @@ import (
 	"strings"
 )
 
-func publishNew(fs afero.Fs, src, dst string) error {
+func nativePublishNew(fs afero.Fs, src, dst string) error {
+	if backend := Backend(fs); backend != nil {
+		return backend.RenameNoReplace(backendPath(fs, src), backendPath(fs, dst))
+	}
 	base := BasePath(fs)
 	if base == nil {
 		return fs.Rename(src, dst)
@@ -33,6 +36,9 @@ func publishNew(fs afero.Fs, src, dst string) error {
 	return e
 }
 func publicationMetadata(fs afero.Fs, src, dst string, exists bool) error {
+	if IsVirtual(fs) {
+		return nil
+	}
 	base := BasePath(fs)
 	if base == nil {
 		return nil
@@ -95,7 +101,7 @@ func syncPublicationDirectory(fs afero.Fs, name string) {
 // New-file permissions are intersected with the parent's default POSIX ACL,
 // matching creation in that directory. Chmod must not widen inherited access.
 func publicationPermissions(fs afero.Fs, stage, dest string, exists bool, mode os.FileMode) error {
-	if !exists {
+	if !exists && !IsVirtual(fs) {
 		if base := BasePath(fs); base != nil {
 			parent := filepath.Dir(afero.FullBaseFsPath(base, dest))
 			n, err := unix.Getxattr(parent, "system.posix_acl_default", nil)

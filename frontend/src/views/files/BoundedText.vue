@@ -77,9 +77,12 @@ async function load(offset = 0) {
       { signal: current.signal }
     );
     const next = await res.json();
-    if (!current.signal.aborted) data.value = next;
+    if (current.signal.aborted) return false;
+    data.value = next;
+    return true;
   } catch (e) {
     if (!current.signal.aborted) error.value = String(e);
+    return false;
   } finally {
     if (controller === current) busy.value = false;
   }
@@ -87,14 +90,12 @@ async function load(offset = 0) {
 async function next() {
   if (!data.value) return;
   const current = data.value.offset;
-  await load(data.value.next);
-  if (!error.value) history.value.push(current);
+  if (await load(data.value.next)) history.value.push(current);
 }
 async function previous() {
   const offset = history.value.at(-1);
   if (offset === undefined) return;
-  await load(offset);
-  if (!error.value) history.value.pop();
+  if (await load(offset)) history.value.pop();
 }
 function reset() {
   data.value = undefined;

@@ -71,13 +71,23 @@ const minScale = ref<number>(0.25);
 const imgex = ref<HTMLImageElement | null>(null);
 const container = ref<HTMLDivElement | null>(null);
 
-onMounted(() => {
-  if (!decodeUTIF() && imgex.value !== null) {
-    imgex.value.src = props.src;
-    imgex.value.alt = decodeURIComponent(
-      props.src.split("/").pop() || "preview"
-    );
+function loadImage() {
+  const img = imgex.value;
+  if (!img) return;
+  img.removeAttribute("src");
+  imageLoaded.value = false;
+  const target = new URL(props.src, location.origin);
+  const name = target.pathname.split("/").pop() || "preview";
+  try {
+    img.alt = decodeURIComponent(name);
+  } catch {
+    img.alt = name;
   }
+  if (!decodeUTIF(target)) img.src = props.src;
+}
+
+onMounted(() => {
+  loadImage();
 
   props.classList.forEach((className) =>
     container.value !== null ? container.value.classList.add(className) : ""
@@ -107,28 +117,18 @@ onBeforeUnmount(() => {
 watch(
   () => props.src,
   () => {
-    if (!decodeUTIF() && imgex.value !== null) {
-      imgex.value.src = props.src;
-      imgex.value.alt = decodeURIComponent(
-        props.src.split("/").pop() || "preview"
-      );
-    }
-
+    loadImage();
     scale.value = 1;
     setZoom();
     setCenter();
   }
 );
 
-const decodeUTIF = () => {
+const decodeUTIF = (target: URL) => {
   cleanupDecoder();
   decodeError.value = "";
-  if (new URL(props.src, location.origin).pathname.includes("/api/preview/"))
-    return false;
-  const suffix = new URL(props.src, location.origin).pathname
-    .split(".")
-    .pop()
-    ?.toLowerCase();
+  if (target.pathname.includes("/api/preview/")) return false;
+  const suffix = target.pathname.split(".").pop()?.toLowerCase();
   if (!["tif", "tiff", "dng", "cr2", "nef"].includes(suffix || ""))
     return false;
   imageAbort = new AbortController();
@@ -136,7 +136,6 @@ const decodeUTIF = () => {
   let timeout: number | undefined;
   void (async () => {
     try {
-      const target = new URL(props.src, location.origin);
       if (target.origin !== location.origin)
         throw new Error("Image preview must use application origin");
       const apiURL = target.pathname + target.search;

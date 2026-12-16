@@ -76,7 +76,11 @@ func listingType(i *files.FileInfo) string {
 	return "blob"
 }
 func directoryPolicy(d *data) string {
-	b, _ := json.Marshal([]any{d.settings.Rules, d.user.Rules, d.user.HideDotfiles, d.server.FollowExternalSymlinks})
+	var tokenPolicy any
+	if d.apiCredential != nil {
+		tokenPolicy = []any{d.apiCredential.ID, d.apiCredential.Path, d.apiCredential.Scopes}
+	}
+	b, _ := json.Marshal([]any{d.settings.Rules, d.user.Rules, d.user.HideDotfiles, d.server.FollowExternalSymlinks, tokenPolicy})
 	return credentialHash(string(b))
 }
 func (f *featureRuntime) indexDirectory(ctx context.Context, j *Job, d *data) (any, error) {
@@ -241,6 +245,7 @@ func (f *featureRuntime) directoryPage(w http.ResponseWriter, r *http.Request, d
 		if e != nil {
 			return errToStatus(e), e
 		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.WriteHeader(http.StatusAccepted)
 		return renderJSON(w, r, map[string]any{"indexing": true, "jobId": j.ID})
 	}

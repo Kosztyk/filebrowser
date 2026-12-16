@@ -8,7 +8,10 @@ import (
 	"os"
 )
 
-func publishNew(fs afero.Fs, src, dst string) error {
+func nativePublishNew(fs afero.Fs, src, dst string) error {
+	if backend := Backend(fs); backend != nil {
+		return backend.RenameNoReplace(backendPath(fs, src), backendPath(fs, dst))
+	}
 	if base := BasePath(fs); base != nil {
 		if e := os.Link(afero.FullBaseFsPath(base, src), afero.FullBaseFsPath(base, dst)); e != nil {
 			return e

@@ -2,12 +2,14 @@ package fbhttp
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/netip"
@@ -57,7 +59,8 @@ type collaboraTestCheck struct {
 }
 
 type collaboraDiscovery struct {
-	Apps []collaboraDiscoveryApp `xml:"net-zone>app"`
+	serverVersion string
+	Apps          []collaboraDiscoveryApp `xml:"net-zone>app"`
 }
 
 type collaboraDiscoveryApp struct {
@@ -73,6 +76,8 @@ type collaboraDiscoveryAction struct {
 }
 
 type wopiTokenClaims struct {
+	Account  string `json:"account"`
+	Session  string `json:"session,omitempty"`
 	UserID   uint   `json:"uid"`
 	Path     string `json:"path"`
 	FileID   string `json:"fid"`
@@ -82,11 +87,14 @@ type wopiTokenClaims struct {
 
 var collaboraTestHandler = withAdmin(func(w http.ResponseWriter, r *http.Request, d *data) (int, error) {
 	req := &collaboraTestRequest{}
-	if err := json.NewDecoder(r.Body).Decode(req); err != nil {
+	if err := decodeBody(w, r, req); err != nil {
 		return http.StatusBadRequest, err
 	}
 
 	cfg := req.Collabora
+	if cfg.WOPISecret == savedSecret {
+		cfg.WOPISecret = d.collaboraConfig().WOPISecret
+	}
 	cfg.URL = strings.TrimRight(strings.TrimSpace(cfg.URL), "/")
 	cfg.PublicURL = strings.TrimRight(strings.TrimSpace(cfg.PublicURL), "/")
 	cfg.InternalURL = strings.TrimRight(strings.TrimSpace(cfg.InternalURL), "/")
@@ -108,12 +116,8 @@ var collaboraTestHandler = withAdmin(func(w http.ResponseWriter, r *http.Request
 	}
 
 	collaboraURL, err := url.Parse(cfg.URL)
-	if cfg.URL == "" || err != nil || collaboraURL.Scheme == "" || collaboraURL.Host == "" {
+	if err != nil || !validIntegrationBase(collaboraURL) {
 		add("collabora_url", "error", "Collabora URL must be a valid absolute URL, for example http://collabora.lan:9980.")
-		return renderCollaboraTest(w, r, checks), nil
-	}
-	if collaboraURL.Scheme != "http" && collaboraURL.Scheme != "https" {
-		add("collabora_url", "error", "Collabora URL must use http or https.")
 		return renderCollaboraTest(w, r, checks), nil
 	}
 	add("collabora_url", "success", "Collabora URL format is valid: "+cfg.URL)
@@ -138,7 +142,7 @@ var collaboraTestHandler = withAdmin(func(w http.ResponseWriter, r *http.Request
 		add("wopi_secret", "success", "WOPI token secret is set.")
 	}
 
-	if _, err := time.ParseDuration(cfg.TokenTTL); err != nil {
+	if ttl, err := time.ParseDuration(cfg.TokenTTL); err != nil || ttl <= 0 {
 		add("token_ttl", "error", "WOPI token lifetime is invalid. Use a Go duration such as 2h, 30m, or 1h30m.")
 	} else {
 		add("token_ttl", "success", "WOPI token lifetime is valid: "+cfg.TokenTTL)
@@ -164,19 +168,12 @@ var collaboraTestHandler = withAdmin(func(w http.ResponseWriter, r *http.Request
 		add("office_actions", "success", "Collabora discovery contains actions for docx, xlsx, and pptx.")
 	}
 
-	if action, ok := firstCollaboraDiscoveryAction(discovery); ok {
-		if actionURL, err := url.Parse(action.URLSrc); err == nil && actionURL.Scheme != "" && actionURL.Host != "" {
-			if actionURL.Scheme != collaboraURL.Scheme {
-				add("editor_url_scheme", "warning", "Discovery advertises editor URLs with "+actionURL.Scheme+" but the configured Collabora URL uses "+collaboraURL.Scheme+". If the browser shows 'invalid response', fix Collabora ssl.enable/ssl.termination/server_name.")
-			} else {
-				add("editor_url_scheme", "success", "Discovery editor URL scheme matches the configured Collabora URL.")
-			}
-		}
+	if validExternal {
+		probeCollaboraWOPIURL(r.Context(), "external", cfg.PublicURL, add)
 	}
-
-	probeCollaboraWOPIURL(r.Context(), "external", cfg.PublicURL, add)
-	probeCollaboraWOPIURL(r.Context(), "internal", cfg.InternalURL, add)
-
+	if validInternal {
+		probeCollaboraWOPIURL(r.Context(), "internal", cfg.InternalURL, add)
+	}
 	return renderCollaboraTest(w, r, checks), nil
 })
 
@@ -203,24 +200,13 @@ func collaboraDiscoveryHasAction(discovery *collaboraDiscovery, ext string) bool
 	return false
 }
 
-func firstCollaboraDiscoveryAction(discovery *collaboraDiscovery) (collaboraDiscoveryAction, bool) {
-	for _, app := range discovery.Apps {
-		for _, action := range app.Actions {
-			if action.URLSrc != "" {
-				return action, true
-			}
-		}
-	}
-	return collaboraDiscoveryAction{}, false
-}
-
 var collaboraOpenHandler = withUser(func(w http.ResponseWriter, r *http.Request, d *data) (int, error) {
 	cfg := d.collaboraConfig()
 	if !cfg.Enabled || strings.TrimSpace(cfg.URL) == "" {
 		return http.StatusNotFound, errors.New("collabora integration is disabled")
 	}
 
-	if !d.user.Perm.Download {
+	if !d.user.Perm.Download || d.apiCredential != nil {
 		return http.StatusForbidden, nil
 	}
 
@@ -244,13 +230,10 @@ var collaboraOpenHandler = withUser(func(w http.ResponseWriter, r *http.Request,
 
 	canWrite := d.user.Perm.Modify
 	fileID := wopiFileID(d.user.ID, filePath)
-	ttl := collaboraTokenTTL(cfg.TokenTTL)
-	token, expiresAt, err := createWOPIToken(d, d.user.ID, filePath, fileID, canWrite, ttl)
-	if err != nil {
-		return http.StatusInternalServerError, err
-	}
-
 	wopiBaseURL := selectCollaboraWOPIBaseURL(cfg, r, d)
+	if callback, err := url.Parse(wopiBaseURL); err != nil || !validIntegrationBase(callback) {
+		return http.StatusBadRequest, errors.New("configure a valid internal or public File Browser WOPI URL")
+	}
 	wopiSrc := strings.TrimRight(wopiBaseURL, "/") + "/wopi/files/" + url.PathEscape(fileID)
 
 	action, err := collaboraActionForExt(r.Context(), cfg.URL, ext, canWrite)
@@ -258,6 +241,15 @@ var collaboraOpenHandler = withUser(func(w http.ResponseWriter, r *http.Request,
 		return http.StatusBadGateway, err
 	}
 
+	canWrite = canWrite && strings.EqualFold(action.Name, "edit")
+	ttl := collaboraTokenTTL(cfg.TokenTTL)
+	token, expiresAt, err := createWOPIToken(d, d.user.ID, filePath, fileID, canWrite, ttl)
+	if err != nil {
+		return http.StatusInternalServerError, err
+	}
+
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
 	editorURL := buildCollaboraActionURL(action.URLSrc, wopiSrc, token, expiresAt, canWrite)
 	return renderJSON(w, r, collaboraOpenResponse{
 		URL:      editorURL,
@@ -283,10 +275,19 @@ func collaboraTokenTTL(raw string) time.Duration {
 	return d
 }
 
+// Do not place account details or a reusable password hash in the editor URL.
+func wopiAccount(d *data) string {
+	mac := hmac.New(sha256.New, d.settings.Key)
+	_ = json.NewEncoder(mac).Encode([]any{"wopi-v1", d.user.ID, d.user.Username, d.user.Password, scopeOf(d), d.collaboraConfig().URL})
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
 func createWOPIToken(d *data, userID uint, filePath, fileID string, canWrite bool, ttl time.Duration) (string, time.Time, error) {
 	now := time.Now().UTC()
-	expiresAt := now.Add(ttl)
+	expiresAt := sessionExpiry(d, now.Add(ttl))
 	claims := wopiTokenClaims{
+		Account:  wopiAccount(d),
+		Session:  d.sessionID,
 		UserID:   userID,
 		Path:     filePath,
 		FileID:   fileID,
@@ -328,15 +329,10 @@ func validateCollaboraBaseURL(checkName, label, raw string, optional bool, add f
 	}
 
 	parsed, err := url.Parse(raw)
-	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+	if err != nil || !validIntegrationBase(parsed) {
 		add(checkName, "error", label+" must be a valid absolute URL.")
 		return false
 	}
-	if parsed.Scheme != "http" && parsed.Scheme != "https" {
-		add(checkName, "error", label+" must use http or https.")
-		return false
-	}
-
 	add(checkName, "success", label+" format is valid: "+raw)
 	return true
 }
@@ -357,7 +353,7 @@ func probeCollaboraWOPIURL(ctx context.Context, label, raw string, add func(stri
 		return
 	}
 
-	probeRes, err := http.DefaultClient.Do(probeReq)
+	probeRes, err := (&http.Client{CheckRedirect: integrationRedirect}).Do(probeReq)
 	if err != nil {
 		add("wopi_"+label+"_url", "warning", collaboraLabel(label)+" File Browser URL was not reachable from this server: "+err.Error()+". Collabora must be able to reach this URL when this URL is selected.")
 		return
@@ -399,7 +395,7 @@ func selectCollaboraWOPIBaseURL(cfg settings.Collabora, r *http.Request, d *data
 	if internalURL != "" {
 		return internalURL
 	}
-	return currentURL
+	return ""
 }
 
 func currentFileBrowserURL(d *data, r *http.Request) string {
@@ -506,8 +502,9 @@ func collaboraActionForExt(ctx context.Context, collaboraURL, ext string, canWri
 
 func fetchCollaboraDiscovery(ctx context.Context, collaboraURL string) (*collaboraDiscovery, error) {
 	base := strings.TrimRight(strings.TrimSpace(collaboraURL), "/")
-	if base == "" {
-		return nil, errors.New("empty collabora.url")
+	origin, err := url.Parse(base + "/")
+	if err != nil || !validIntegrationBase(origin) {
+		return nil, errors.New("configure a valid Collabora base HTTP(S) URL without credentials, query, or fragment")
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -518,7 +515,7 @@ func fetchCollaboraDiscovery(ctx context.Context, collaboraURL string) (*collabo
 		return nil, err
 	}
 
-	res, err := http.DefaultClient.Do(req)
+	res, err := (&http.Client{CheckRedirect: integrationRedirect}).Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch Collabora discovery: %w", err)
 	}
@@ -529,33 +526,60 @@ func fetchCollaboraDiscovery(ctx context.Context, collaboraURL string) (*collabo
 	}
 
 	var discovery collaboraDiscovery
-	if err := xml.NewDecoder(res.Body).Decode(&discovery); err != nil {
+	if err := xml.NewDecoder(io.LimitReader(res.Body, 4<<20)).Decode(&discovery); err != nil {
 		return nil, fmt.Errorf("failed to parse Collabora discovery XML: %w", err)
 	}
+	// Discovery is untrusted metadata. An action receives a live WOPI token.
+	// Resolve relative paths and retain actions only on the configured origin.
+	rejected, accepted := 0, 0
+	for i := range discovery.Apps {
+		app := &discovery.Apps[i]
+		valid := app.Actions[:0]
+		for _, action := range app.Actions {
+			raw := strings.TrimSpace(collaboraPlaceholder.ReplaceAllString(action.URLSrc, ""))
+			if raw == "" {
+				continue
+			}
+			target, err := origin.Parse(raw)
+			if err != nil || target.User != nil || target.Fragment != "" || strings.Contains(raw, "\\") || !sameURLOrigin(origin.String(), target.String()) {
+				rejected++
+				continue
+			}
+			action.URLSrc = target.String()
+			valid = append(valid, action)
+			accepted++
+		}
+		app.Actions = valid
+	}
+	if accepted == 0 && rejected > 0 {
+		return nil, errors.New("Collabora discovery must advertise the configured editor origin. Check server_name and proxy TLS settings")
+	}
+	discovery.serverVersion = res.Header.Get("X-Collabora-Version")
 	return &discovery, nil
 }
 
 func buildCollaboraActionURL(urlsrc, wopiSrc, token string, expiresAt time.Time, canWrite bool) string {
-	cleaned := collaboraPlaceholder.ReplaceAllString(urlsrc, "")
-	separator := "?"
-	if strings.Contains(cleaned, "?") {
-		if strings.HasSuffix(cleaned, "?") || strings.HasSuffix(cleaned, "&") {
-			separator = ""
-		} else {
-			separator = "&"
-		}
+	target, err := url.Parse(collaboraPlaceholder.ReplaceAllString(urlsrc, ""))
+	if err != nil {
+		return ""
 	}
-
 	permission := "view"
 	if canWrite {
 		permission = "edit"
 	}
 
-	values := url.Values{}
+	values := target.Query()
+	for key := range values {
+		switch strings.ToLower(key) {
+		case "wopisrc", "access_token", "access_token_ttl", "permission":
+			values.Del(key)
+		}
+	}
 	values.Set("WOPISrc", wopiSrc)
 	values.Set("access_token", token)
 	values.Set("access_token_ttl", fmt.Sprintf("%d", expiresAt.UnixMilli()))
 	values.Set("permission", permission)
 
-	return cleaned + separator + values.Encode()
+	target.RawQuery = values.Encode()
+	return target.String()
 }

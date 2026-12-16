@@ -42,6 +42,7 @@
                 class="action"
                 :aria-label="$t('buttons.copyToClipboard')"
                 :title="$t('buttons.copyToClipboard')"
+                :disabled="!buildLink(link)"
                 @click="copyToClipboard(buildLink(link))"
               >
                 <i class="material-icons">content_paste</i>
@@ -326,26 +327,13 @@ export default {
   },
   methods: {
     ...mapActions(useLayoutStore, ["closeHovers"]),
-    copyToClipboard: function (text) {
-      copy({ text }).then(
-        () => {
-          // clipboard successfully set
-          this.$showSuccess(this.$t("success.linkCopied"));
-        },
-        () => {
-          // clipboard write failed
-          copy({ text }, { permission: true }).then(
-            () => {
-              // clipboard successfully set
-              this.$showSuccess(this.$t("success.linkCopied"));
-            },
-            (e) => {
-              // clipboard write failed
-              this.$showError(e);
-            }
-          );
-        }
-      );
+    async copyToClipboard(text) {
+      try {
+        await copy({ text });
+        this.$showSuccess(this.$t("success.linkCopied"));
+      } catch (error) {
+        this.$showError(error);
+      }
     },
     validateErugoShare: function () {
       if (!this.erugoEnabled) {
@@ -409,7 +397,9 @@ export default {
         this.sort();
 
         if (this.erugoEnabled) {
-          this.copyToClipboard(this.buildLink(res));
+          const link = this.buildLink(res);
+          if (!link) throw new Error("Invalid Erugo share link");
+          await this.copyToClipboard(link);
           this.$showSuccess(this.$t("settings.erugoShareCreated"));
         }
 

@@ -77,6 +77,15 @@ var shareListHandler = withPermShare(func(w http.ResponseWriter, r *http.Request
 		return http.StatusInternalServerError, err
 	}
 
+	if !d.user.Perm.Admin {
+		visible := make([]*share.Link, 0, len(s))
+		for _, link := range s {
+			if link.UserID == d.user.ID && canManageSharePath(d, link.Path) {
+				visible = append(visible, link)
+			}
+		}
+		s = visible
+	}
 	sort.Slice(s, func(i, j int) bool {
 		if s[i].UserID != s[j].UserID {
 			return s[i].UserID < s[j].UserID
@@ -87,7 +96,24 @@ var shareListHandler = withPermShare(func(w http.ResponseWriter, r *http.Request
 	return renderJSON(w, r, toShareResponses(s))
 })
 
+// Viewing an existing link grants access to the shared object. For scoped
+// credentials check both the path rules and the bound filesystem, including
+// symlink confinement. Interactive owners can still revoke stale links.
+func canManageSharePath(d *data, path string) bool {
+	if !d.CheckRules(path) {
+		return false
+	}
+	if d.apiCredential != nil {
+		_, err := d.user.Fs.Stat(path)
+		return err == nil
+	}
+	return true
+}
+
 var shareGetsHandler = withPermShare(func(w http.ResponseWriter, r *http.Request, d *data) (int, error) {
+	if !canManageSharePath(d, r.URL.Path) {
+		return http.StatusForbidden, nil
+	}
 	var (
 		s   []*share.Link
 		err error
@@ -147,7 +173,7 @@ var shareDeleteHandler = withPermShare(func(_ http.ResponseWriter, r *http.Reque
 		return errToStatus(err), err
 	}
 
-	if link.UserID != d.user.ID && !d.user.Perm.Admin {
+	if (!d.user.Perm.Admin && link.UserID != d.user.ID) || (d.apiCredential != nil && !canManageSharePath(d, link.Path)) {
 		return http.StatusForbidden, nil
 	}
 
@@ -156,6 +182,9 @@ var shareDeleteHandler = withPermShare(func(_ http.ResponseWriter, r *http.Reque
 })
 
 var sharePostHandler = withPermShare(func(w http.ResponseWriter, r *http.Request, d *data) (int, error) {
+	if !d.Check(r.URL.Path) {
+		return http.StatusForbidden, nil
+	}
 	// Only allow sharing paths that currently exist. Otherwise a share could be
 	// created for a non-existent path and would silently start exposing
 	// whatever file later appears there.
@@ -163,40 +192,46 @@ var sharePostHandler = withPermShare(func(w http.ResponseWriter, r *http.Request
 	// d.user.Fs is scoped, so Stat also refuses to follow a symlink whose target
 	// escapes the user's scope: that returns a permission error here and so
 	// blocks creating a share that points out of scope.
-	if _, err := d.user.Fs.Stat(r.URL.Path); err != nil {
+	info, err := d.user.Fs.Stat(r.URL.Path)
+	if err != nil {
 		return errToStatus(err), err
 	}
 
 	var s *share.Link
 	var body share.CreateBody
 	if r.Body != nil {
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxAuthBodySize)).Decode(&body); err != nil {
 			return http.StatusBadRequest, fmt.Errorf("failed to decode body: %w", err)
 		}
 		defer r.Body.Close()
 	}
 
 	if d.settings.Erugo.Enabled {
-		if d.features != nil && !strings.EqualFold(r.URL.Query().Get("sync"), "true") {
-			j, e := d.features.submit(d, "erugo", erugoWork{cleanFileBrowserPath(r.URL.Path), body}, nil)
-			if e != nil {
-				return errToStatus(e), e
-			}
-			w.WriteHeader(http.StatusAccepted)
-			return renderJSON(w, r, map[string]any{"jobId": j.ID, "status": "running", "external": true})
+		if body.Password != "" {
+			return http.StatusBadRequest, errors.New("Erugo does not support a File Browser link password")
 		}
-		externalShare, err := createErugoShare(r.Context(), d, r.URL.Path, body)
-		if err != nil {
-			if status := erugoUpstreamStatus(err); status != 0 {
-				return status, err
-			}
-			return errToStatus(err), err
+		if d.features == nil {
+			return http.StatusServiceUnavailable, errors.New("Erugo sharing requires the job manager")
 		}
-		return renderJSON(w, r, externalShare)
+		path := cleanFileBrowserPath(r.URL.Path)
+		var versions []string
+		if info.Mode().IsRegular() {
+			versions = []string{path}
+		}
+		j, e := d.features.submit(d, "erugo", erugoWork{path, body}, versions)
+		if e != nil {
+			return errToStatus(e), e
+		}
+		if strings.EqualFold(r.URL.Query().Get("sync"), "true") {
+			return awaitSubmittedJob(w, r, d, j)
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusAccepted)
+		return renderJSON(w, r, map[string]any{"jobId": j.ID, "status": "running", "external": true})
 	}
 
-	bytes := make([]byte, 6)
-	_, err := rand.Read(bytes)
+	bytes := make([]byte, 24)
+	_, err = rand.Read(bytes)
 	if err != nil {
 		return http.StatusInternalServerError, err
 	}
@@ -206,24 +241,23 @@ var sharePostHandler = withPermShare(func(w http.ResponseWriter, r *http.Request
 	var expire int64 = 0
 
 	if body.Expires != "" {
-		num, err := strconv.Atoi(body.Expires)
-		if err != nil {
-			return http.StatusInternalServerError, err
-		}
-
-		var add time.Duration
+		num, err := strconv.ParseInt(body.Expires, 10, 64)
+		unit := time.Hour
 		switch body.Unit {
 		case "seconds":
-			add = time.Second * time.Duration(num)
+			unit = time.Second
 		case "minutes":
-			add = time.Minute * time.Duration(num)
+			unit = time.Minute
 		case "days":
-			add = time.Hour * 24 * time.Duration(num)
+			unit = 24 * time.Hour
+		case "", "hours":
 		default:
-			add = time.Hour * time.Duration(num)
+			return http.StatusBadRequest, nil
 		}
-
-		expire = time.Now().Add(add).Unix()
+		if err != nil || num <= 0 || num > int64((1<<63-1)/unit) {
+			return http.StatusBadRequest, nil
+		}
+		expire = time.Now().Add(time.Duration(num) * unit).Unix()
 	}
 
 	hash, status, err := getSharePasswordHash(body)
@@ -261,6 +295,9 @@ func getSharePasswordHash(body share.CreateBody) (data []byte, statuscode int, e
 		return nil, 0, nil
 	}
 
+	if len(body.Password) > 72 {
+		return nil, http.StatusBadRequest, bcrypt.ErrPasswordTooLong
+	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(body.Password), bcrypt.DefaultCost)
 	if err != nil {
 		return nil, http.StatusInternalServerError, fmt.Errorf("failed to hash password: %w", err)

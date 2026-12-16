@@ -56,7 +56,7 @@ func (e extractor) ExtractToken(r *http.Request) (string, error) {
 		return token, nil
 	}
 
-	if r.Method == http.MethodGet {
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
 		cookie, _ := r.Cookie("auth")
 		if cookie != nil && strings.Count(cookie.Value, ".") == 2 {
 			return cookie.Value, nil
@@ -66,24 +66,20 @@ func (e extractor) ExtractToken(r *http.Request) (string, error) {
 	return "", request.ErrNoTokenInRequest
 }
 
-func renewableErr(err error, r *http.Request, d *data, tk *authToken) bool {
-	if d.settings.AuthMethod != fbAuth.MethodProxyAuth || err == nil {
+// Permit only the expiry error. The parser verifies the signature before
+// checking the claims and can report multiple claim errors together.
+func acceptsExpiredToken(err error, r *http.Request, d *data, tk *authToken, renewing bool) bool {
+	if !errors.Is(err, jwt.ErrTokenExpired) || errors.Is(err, jwt.ErrTokenNotValidYet) ||
+		errors.Is(err, jwt.ErrTokenSignatureInvalid) || tk.ExpiresAt == nil {
 		return false
 	}
-
-	if d.settings.LogoutPage == settings.DefaultLogoutPage {
-		return false
+	// The named session is checked in sessionValid before use. An ordinary
+	// file route cannot opt into renewal by ending its path with "renew".
+	renewable := renewing && tk.ID != "" && d.features != nil
+	if d.settings.AuthMethod == fbAuth.MethodProxyAuth {
+		return (renewable || d.settings.LogoutPage != settings.DefaultLogoutPage) && proxyAsserts(r, d, tk.User.ID)
 	}
-
-	if !errors.Is(err, jwt.ErrTokenExpired) {
-		return false
-	}
-
-	// The expiration is only waived because the trusted proxy, not the token,
-	// decides when the session ends. Require the proxy to still assert the same
-	// identity on this request, otherwise a token that leaked before it expired
-	// would authenticate on its own forever.
-	return proxyAsserts(r, d, tk.User.ID)
+	return renewable
 }
 
 // proxyAsserts reports whether the proxy-auth header on r identifies the user
@@ -114,45 +110,67 @@ func proxyAsserts(r *http.Request, d *data, id uint) bool {
 }
 
 func withUser(fn handleFunc) handleFunc {
+	return withIdentity(fn, false)
+}
+
+func withIdentity(fn handleFunc, renewing bool) handleFunc {
 	return func(w http.ResponseWriter, r *http.Request, d *data) (int, error) {
-		keyFunc := func(_ *jwt.Token) (interface{}, error) {
-			return d.settings.Key, nil
+		if renewing && r.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			return http.StatusMethodNotAllowed, nil
 		}
-
-		var tk authToken
-		p := jwt.NewParser(jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}), jwt.WithExpirationRequired())
-		token, err := request.ParseFromRequest(r, &extractor{}, keyFunc, request.WithClaims(&tk), request.WithParser(p))
-		sessionRenewal := false
-		if err != nil && errors.Is(err, jwt.ErrTokenExpired) && r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/renew") && tk.ID != "" && tk.ExpiresAt != nil {
-			verified, verifyErr := request.ParseFromRequest(r, &extractor{}, keyFunc, request.WithClaims(&tk), request.WithParser(jwt.NewParser(jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}), jwt.WithoutClaimsValidation())))
-			sessionRenewal = verifyErr == nil && verified != nil && verified.Valid
-		}
-		if (err != nil || !token.Valid) && !sessionRenewal && !renewableErr(err, r, d, &tk) {
-			return http.StatusUnauthorized, nil
-		}
-
-		expiresSoon := tk.ExpiresAt != nil && time.Until(tk.ExpiresAt.Time) < time.Hour
-		updated := tk.IssuedAt != nil && tk.IssuedAt.Unix() < d.store.Users.LastUpdate(tk.User.ID)
-
-		if expiresSoon || updated {
-			w.Header().Add("X-Renew-Token", "true")
-		}
-
-		d.user, err = d.store.Users.Get(d.server.Root, d.server.FollowExternalSymlinks, tk.User.ID)
-		if err != nil {
-			return http.StatusInternalServerError, err
-		}
-
-		if !sessionValid(r, d, &tk) {
-			return http.StatusUnauthorized, nil
+		if raw := tokenRequest(r); raw != "" {
+			if renewing {
+				return http.StatusForbidden, nil
+			}
+			if status, err := authenticateAPI(w, r, d, raw); status != 0 || err != nil {
+				return status, err
+			}
+		} else if status, err := authenticateSession(w, r, d, renewing); status != 0 || err != nil {
+			return status, err
 		}
 		d.idempotency = r.Header.Get("Idempotency-Key")
 		if len(d.idempotency) > 128 {
 			return http.StatusBadRequest, errors.New("idempotency key exceeds 128 bytes")
 		}
 		canonicalizeRequestPath(r)
-		return fn(w, r, d)
+		if d.features != nil {
+			d.features.attach(d)
+		}
+		status, err := fn(w, r, d)
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			return http.StatusRequestEntityTooLarge, err
+		}
+		return status, err
 	}
+}
+
+func authenticateSession(w http.ResponseWriter, r *http.Request, d *data, renewing bool) (int, error) {
+	keyFunc := func(_ *jwt.Token) (interface{}, error) { return d.settings.Key, nil }
+	var tk authToken
+	p := jwt.NewParser(jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}), jwt.WithExpirationRequired())
+	token, err := request.ParseFromRequest(r, &extractor{}, keyFunc, request.WithClaims(&tk), request.WithParser(p))
+	if (err != nil || token == nil || !token.Valid) && !acceptsExpiredToken(err, r, d, &tk, renewing) {
+		return http.StatusUnauthorized, nil
+	}
+
+	d.user, err = d.store.Users.Get(d.server.Root, d.server.FollowExternalSymlinks, tk.User.ID)
+	if errors.Is(err, fberrors.ErrNotExist) {
+		return http.StatusUnauthorized, nil
+	}
+	if err != nil {
+		return http.StatusInternalServerError, err
+	}
+	if !sessionValid(r, d, &tk) {
+		return http.StatusUnauthorized, nil
+	}
+	expiresSoon := tk.ExpiresAt != nil && time.Until(tk.ExpiresAt.Time) < time.Hour
+	updated := tk.IssuedAt != nil && tk.IssuedAt.Unix() < d.store.Users.LastUpdate(tk.User.ID)
+	if expiresSoon || updated {
+		w.Header().Set("X-Renew-Token", "true")
+	}
+	return 0, nil
 }
 
 func withAdmin(fn handleFunc) handleFunc {
@@ -167,6 +185,10 @@ func withAdmin(fn handleFunc) handleFunc {
 
 func loginHandler(tokenExpireTime time.Duration) handleFunc {
 	return func(w http.ResponseWriter, r *http.Request, d *data) (int, error) {
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			return http.StatusMethodNotAllowed, nil
+		}
 		if r.Body != nil {
 			r.Body = http.MaxBytesReader(w, r.Body, maxAuthBodySize)
 		}
@@ -194,7 +216,7 @@ type signupBody struct {
 }
 
 var signupHandler = func(w http.ResponseWriter, r *http.Request, d *data) (int, error) {
-	if !d.settings.Signup {
+	if !d.settings.Signup || r.Method != http.MethodPost {
 		return http.StatusMethodNotAllowed, nil
 	}
 
@@ -255,10 +277,10 @@ var signupHandler = func(w http.ResponseWriter, r *http.Request, d *data) (int, 
 }
 
 func renewHandler(tokenExpireTime time.Duration) handleFunc {
-	return withUser(func(w http.ResponseWriter, r *http.Request, d *data) (int, error) {
+	return withIdentity(func(w http.ResponseWriter, r *http.Request, d *data) (int, error) {
 		w.Header().Set("X-Renew-Token", "false")
 		return printToken(w, r, d, d.user, tokenExpireTime)
-	})
+	}, true)
 }
 
 func printToken(w http.ResponseWriter, r *http.Request, d *data, user *users.User, tokenExpirationTime time.Duration) (int, error) {
@@ -296,6 +318,7 @@ func printToken(w http.ResponseWriter, r *http.Request, d *data, user *users.Use
 		return http.StatusInternalServerError, err
 	}
 
+	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "text/plain")
 	if _, err := w.Write([]byte(signed)); err != nil {
 		return http.StatusInternalServerError, err

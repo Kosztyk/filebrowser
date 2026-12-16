@@ -1,6 +1,6 @@
 # Building File Browser
 
-This custom source bundle updates the archived upstream project and preserves its custom integrations. Use Node.js 26.13.0, pnpm 12.16.1, Go 1.27.3, and Task 3.54.0. See [docs/INSTALL_3.3.1.md](docs/INSTALL_3.3.1.md) for current installation/upgrade; [UPGRADE_NOTES.md](UPGRADE_NOTES.md) is a historical 3.1.x report.
+See [build and verification](docs/build.md) for the 4.0.2 toolchain and CI commands. For installation, upgrades and rollback, use the [installation guide](docs/installation.md).
 
 ## Project Structure
 
@@ -120,4 +120,3 @@ After implementing the interface you should:
 3. Add it to the [`authBackend.Get`](https://github.com/filebrowser/filebrowser/blob/master/storage/bolt/auth.go).
 
 If you need to add more flags, please update the function `addConfigFlags`.
-

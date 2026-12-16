@@ -41,14 +41,9 @@ By default no commands are available as the command list is empty. To enable com
 You can do this by adding them in Settings > User Management > (edit user) > Commands or to *apply to all new users created from that point forward* they can be set in Settings > Global Settings
 
 > [!NOTE]
-> 
+>
 > If using a proxy manager then remember to enable websockets support for the File Browser proxy
 
 > [!NOTE]
-> 
-> If using Docker and you want to add a new command that is not in the base image then you will need to build a custom Docker image using `filebrowser/filebrowser` as a base image.  For example to add 7z:
-> 
-> ```docker
-> FROM filebrowser/filebrowser
-> RUN sudo apt install p7zip-full
-> ```
+>
+> The offline image has no shell. Keep command execution disabled and use a separate, restricted service for processing untrusted files.

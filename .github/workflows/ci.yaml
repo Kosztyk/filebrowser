@@ -154,7 +154,7 @@ jobs:
           cd "$RUNNER_TEMP/check-release"/filebrowser-*-full
           trap 'docker compose down' EXIT
           sh start-offline.sh
-          curl --retry 20 --retry-connrefused --retry-delay 1 -fsS http://127.0.0.1:8000/health
+          curl -fsS http://127.0.0.1:8000/health
           docker compose exec -T filebrowser /bin/filebrowser version | grep -Fx 'File Browser v4.0.2/security-review'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

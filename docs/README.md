@@ -1,57 +1,22 @@
-> **Current fork documentation:** For File Browser **3.3.1**, use [README](../README.md) and [installation/upgrade](INSTALL_3.3.1.md), plus [integrations](INTEGRATIONS_3.3.1.md). Material below is retained as historical/underlying reference and may describe earlier versions.
+# File Browser 4.0.2 documentation
 
-<p align="center">
-  <img src="../branding/banner.png" width="550"/>
-</p>
+## Install and maintain
 
-> [!WARNING]
->
-> **Upstream File Browser was archived on 2026-09-01.** This is a separately maintained fork; assess its security independently. Existing releases and Docker images stay online. For the known unaddressed security issues and hardening guidance, read the [README](../README.md#security).
+- [Installation, Compose volumes, offline startup and rollback](installation.md)
+- [Standalone Linux binaries](../NATIVE_INSTALL.md)
+- [Upgrade a 3.3.1 systemd jail and roll back](../native-install/jail/README.md)
+- [Build, test and package the release](build.md)
+- [Security and vulnerability reporting](../SECURITY.md)
 
-File Browser provides a file managing interface within a specified directory and it can be used to upload, delete, preview and edit your files. It is a **create-your-own-cloud**-kind of software where you can just install it on your server, direct it to a path and access your files through a nice web interface.
+## Use File Browser
 
-![Preview](static/example.gif)
+- [Workspace guide](4.0.2.md) covers transfers, prepared ZIPs, activity, recovery, storage, search, favorites, file requests, tokens and security.
+- [Python transfer client](transfers.md) covers uploads, resumable downloads, batch retries and jobs.
+- [Integrations](integrations.md) covers Erugo, ConvertX, ClamAV and Collabora Online.
+- [Object storage](object-storage.md) covers S3 requirements, credentials, backups and isolated restores.
 
-## Custom 3.3.1 features and deployment
+## Reference
 
-- [Install / upgrade 3.3.1](INSTALL_3.3.1.md)
-- [Erugo, ConvertX, ClamAV and Collabora integrations](INTEGRATIONS_3.3.1.md)
-- [Release notes and feature inventory](../CHANGELOG_CUSTOM.md)
+[Server CLI](cli/filebrowser.md) · [Authentication](authentication.md) · [Customization](customization.md) · [Command execution](command-execution.md) · [Troubleshooting](troubleshooting.md)
 
-## Contents
-
-- [Installation](installation.md)
-- [Customization](customization.md)
-- [Authentication](authentication.md)
-- [Command Execution](command-execution.md)
-- [Deployment](deployment.md)
-- [Troubleshooting](troubleshooting.md)
-- [Command Line Usage](cli/filebrowser.md)
-
-Project-level documents live in the repository root: [README](../README.md), [Building File Browser](../CONTRIBUTING.md), [Security Policy](../SECURITY.md), [Code of Conduct](../CODE-OF-CONDUCT.md), [Changelog](../CHANGELOG.md) and [License](../LICENSE).
-
-## Features
-
-- **Easy Login System**
-
-  ![Login screen](static/1.jpg)
-
-- **Sleek Interface**
-
-  ![File listing](static/2.jpg)
-
-- **User Management**
-
-  ![User management](static/3.jpg)
-
-- **File Editing**
-
-  ![File editor](static/4.jpg)
-
-- **Custom Commands**
-
-  ![Command runner](static/5.jpg)
-
-- **Customization**
-
-  ![Customization settings](static/6.jpg)
+Read the [4.0.2 release notes](releases/4.0.2.md) and [fork changelog](../CHANGELOG_CUSTOM.md) for version-specific changes. Older guides with a version in their filename describe that version's defaults.

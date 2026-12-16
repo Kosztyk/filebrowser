@@ -1,12 +1,11 @@
-site_name: File Browser
+site_name: File Browser 4.0.2
 site_description: 'A web-based file browser and manager for your files'
 site_author: 'File Browser Contributors'
-site_url: 'https://filebrowser.org'
 
-repo_name: 'filebrowser/filebrowser'
-repo_url: 'https://github.com/filebrowser/filebrowser'
+repo_name: 'Kosztyk/filebrowser'
+repo_url: 'https://github.com/Kosztyk/filebrowser'
 
-copyright: 'Copyright &copy; 2025 File Browser Contributors'
+copyright: 'Copyright &copy; 2026 File Browser Contributors'
 
 theme:
   name: material
@@ -88,14 +87,18 @@ extra:
   generator: false
   social:
     - icon: fontawesome/brands/github
-      link: https://github.com/filebrowser/filebrowser
-    - icon: fontawesome/brands/docker
-      link: https://hub.docker.com/r/filebrowser/filebrowser
+      link: https://github.com/Kosztyk/filebrowser
+    - icon: fontawesome/solid/download
+      link: https://github.com/Kosztyk/filebrowser/releases
 
 nav:
   - Home: index.md
   - Documentation:
     - Installation: installation.md
+    - Workspace: workspace.md
+    - Transfer client: transfers.md
+    - Integrations: integrations.md
+    - Object storage: object-storage.md
     - Configuration:
       - customization.md
       - authentication.md

@@ -11,7 +11,7 @@ You can customize File Browser to use your own branding. This includes the follo
 - **Disable Used Percentage**: disables the disk usage information on the sidebar.
 - **Branding Folder**: directory which can contain two items:
   - `custom.css`, containing a global stylesheet to apply to all users.
-  - `img`, a directory which can replace all the [default logotypes](https://github.com/filebrowser/filebrowser/tree/master/frontend/public/img) from the application.
+  - `img`, a directory which can replace all the [default logotypes](https://github.com/Kosztyk/filebrowser/tree/master/frontend/public/img) from the application.
 
 This can be configured by the administrator user, under **Settings → Global Settings**. You can also update the configuration directly using the [CLI](cli/filebrowser-config-set.md):
 
@@ -21,13 +21,13 @@ filebrowser config set --branding.name "My Name" \
   --branding.disableExternal
 ```
 
-> [!NOTE] 
+> [!NOTE]
 >
 > If you are using Docker, you need to mount a volume with the `branding` directory in order for it to be accessible from within the container.
 
 ### Custom Icons
 
-To replace the default logotype and favicons, you need to create an `img` directory under the branding directory. The structure of this directory must mimic the one from the [default logotypes](https://github.com/filebrowser/filebrowser/tree/master/frontend/public/img):
+To replace the default logotype and favicons, you need to create an `img` directory under the branding directory. The structure of this directory must mimic the one from the [default logotypes](https://github.com/Kosztyk/filebrowser/tree/master/frontend/public/img):
 
 ```
 img/
@@ -38,7 +38,7 @@ img/
     (...)
 ```
 
-Note that there are different versions of the same favicon in multiple sizes. To replace all of them, you need to add versions for all of them. You can use the [Real Favicon Generator](https://realfavicongenerator.net/) to generate these for you from your base image. 
+Note that there are different versions of the same favicon in multiple sizes. To replace all of them, you need to add versions for all of them. You can use the [Real Favicon Generator](https://realfavicongenerator.net/) to generate these for you from your base image.
 
 > [!NOTE]
 >

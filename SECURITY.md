@@ -1,30 +1,15 @@
-# Security Policy
+# Security policy
 
-## Supported Versions
+This policy covers [Kosztyk/filebrowser](https://github.com/Kosztyk/filebrowser). Its release history is separate from the archived [upstream project](https://github.com/filebrowser/filebrowser). Review the [upstream advisories](https://github.com/filebrowser/filebrowser/security/advisories) as well as this fork's [security page](https://github.com/Kosztyk/filebrowser/security). A passing build or dependency scan carries no guarantee that a deployment is secure.
 
-No version receives security fixes. The last planned release has already shipped and no further changes will be merged.
+## Report a vulnerability
 
-| Version | Supported |
-| ------- | --------- |
-| 2.x     | ❌        |
-| < 2.0   | ❌        |
+Use **Report a vulnerability** on this repository's [Security page](https://github.com/Kosztyk/filebrowser/security) if available. If private reporting is unavailable, ask the maintainer for a private channel in a public issue without posting sensitive details. Include the fork version, commit, configuration with secrets removed, impact and minimal steps using disposable files. Never attach credentials, databases, server logs with secrets or real user files.
 
-## Before Reporting
+## Operate safely
 
-This project is being wound down. To avoid duplicates, first check the [existing advisories](https://github.com/filebrowser/filebrowser/security/advisories) and open issues, and confirm:
-
-- **It concerns this project, not a fork.** Reports about code, features, or endpoints that don't exist here belong to the relevant fork.
-- **It isn't an already-known class** that remains unaddressed. Those are listed under [Security](README.md#security) in the README; reports covering them are likely to be closed as duplicates.
-
-## Reporting a Vulnerability
-
-Until 2026-09-01, report privately via the [Security](https://github.com/filebrowser/filebrowser/security) page. After that date this repository is read-only and reports can no longer be submitted.
-
-Please include, where possible:
-
-- The commit the issue was found at
-- A plaintext proof of concept (no binaries)
-- Steps to reproduce
-- Recommended remediation, if any
-
-No fix will ship for any report: the last planned release has already shipped and no further changes will be merged. Reports may still be published as advisories so that people running File Browser can assess their exposure.
+- Bind to a trusted interface, use TLS and require authentication. Review any public download or upload links separately. Treat anyone holding a link as a potential recipient.
+- Serve a dedicated directory. Keep configuration, databases, backup archives, private keys and logs outside it. Give the service account only the access it needs. Keep shell commands and hooks disabled.
+- Use short-lived tokens scoped to one folder and the minimum operations. Revoke exposed tokens and rotate leaked passwords. Keep first-run logs private.
+- Restrict outbound integrations to trusted destinations. Protect the scanner, office server and storage provider from direct public access. Check skipped scans and the oversized-file policy before accepting untrusted uploads.
+- Back up served files and application state together. Test recovery on an isolated copy. Running two writers on one namespace can corrupt state.

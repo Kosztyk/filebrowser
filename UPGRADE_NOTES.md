@@ -1,4 +1,5 @@
-> **Current fork documentation:** For File Browser **3.3.1**, use [README](README.md) and [installation/upgrade](docs/INSTALL_3.3.1.md), plus [integrations](docs/INTEGRATIONS_3.3.1.md). Material below is retained as historical/underlying reference and may describe earlier versions.
+> For File Browser 4.0.2, see [installation and rollback](docs/installation.md) and [integrations](docs/integrations.md). The reference below describes an earlier version.
+
 
 # Filebrowser custom build 3.1.0
 

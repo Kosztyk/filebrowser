@@ -1,6 +1,10 @@
 # Changelog
 
-All notable changes to this project will be documented in this file. See [commit-and-tag-version](https://github.com/absolute-version/commit-and-tag-version) for commit guidelines.
+## [4.0.2](docs/releases/4.0.2.md) (2026-12-16)
+
+The Kosztyk fork adds a recovery and transfer workspace, file requests, scoped tokens, storage controls and optional S3-compatible storage. See the [fork changelog](CHANGELOG_CUSTOM.md) for 4.0.2 and earlier 3.x releases.
+
+## Upstream history
 
 ## [2.63.23](https://github.com/filebrowser/filebrowser/compare/v2.63.22...v2.63.23) (2026-07-27)
 ## [2.63.22](https://github.com/filebrowser/filebrowser/compare/v2.63.21...v2.63.22) (2026-07-27)

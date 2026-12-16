@@ -1,118 +1,75 @@
-# File Browser 3.3.1 — Kosztyk advanced fork
+<p align="center">
+  <img src="branding/banner.png" alt="File Browser" width="510">
+</p>
 
-[![Source](https://img.shields.io/badge/source-Kosztyk%2Ffilebrowser-blue)](https://github.com/Kosztyk/filebrowser)
-![Version](https://img.shields.io/badge/version-3.3.1-informational)
+# File Browser 4.0.2
 
-This is a **custom-maintained fork**, not an official upstream File Browser release or a claim that upstream development has resumed. It preserves the original browser-based file manager, administrator controls and native File Browser shares while adding integrated file services and safer long-running operations. The upstream File Browser project was archived in September 2026; this fork must be assessed and maintained separately.
+[![Release](https://img.shields.io/badge/release-V4.0.2-0969da)](https://github.com/Kosztyk/filebrowser/releases/tag/V4.0.2)
+[![Continuous Integration](https://github.com/Kosztyk/filebrowser/actions/workflows/ci.yaml/badge.svg?branch=master)](https://github.com/Kosztyk/filebrowser/actions/workflows/ci.yaml)
+[![License](https://img.shields.io/badge/license-Apache%202.0-188038)](LICENSE)
 
-![File Browser](branding/banner.png)
+Manage a folder on your server from a browser. Browse, preview, edit and share files, collect uploads from guests, or automate large transfers from the command line. This is the **Kosztyk fork** of [File Browser](https://github.com/filebrowser/filebrowser). It has its own releases and upgrade instructions.
 
-## What's new in 3.3.1
+[Download 4.0.2](https://github.com/Kosztyk/filebrowser/releases/tag/V4.0.2) · [Install or upgrade](docs/installation.md) · [Workspace guide](docs/4.0.2.md) · [Documentation](docs/README.md)
 
-**3.3.1 corrects the directory UI regressions in 3.3.0:** folders appear before files; list, grid and gallery styling, thumbnails and permission-aware right-click menus work with paginated directories. Search-as-you-type, sorting, paging, selection persistence, keyboard actions, drop targets and folder totals have been corrected. See [3.3.1 UI release notes](DIRECTORY_UI_RELEASE.md).
+## What's new since 3.3.1
 
-The 3.3.x line also adds:
+Open **Workspace** in the sidebar. The folder-first list, grid, gallery and context menus are still available under **Back to files**.
 
-| Area | Features |
-|---|---|
-| **Durable operations** | Background jobs for scanning, archive operations, conversion, prepared downloads and Erugo sharing; cancellation, retry/review and recovery after restart. |
-| **Transfers & recovery** | TUS resumable uploads, conflict handling, atomic publication, version history / restore, resumable ranged downloads of prepared folders and upload/session durability. |
-| **Archive tools** | Browse ZIP/other supported archives, preview/download individual contents, extract selected entries or entire archives, and apply extraction resource limits. |
-| **Erugo** | Share files/folders, download bandwidth limits, reverse shares / file requests with upload speed limits, long-upload handling, native-sharing fallback. |
-| **ConvertX** | Convert selected files from toolbar or context menu, choose supported formats, track server-side conversion jobs, avoid accidental overwrites. |
-| **ClamAV** | Automatic scans on uploads plus manual scans using a compatible HTTP REST scanning API; configurable size/oversize policy; infected files are rejected. |
-| **Collabora Online** | Open/edit office documents via WOPI, callback host configuration, expiring office leases and conflict-aware save handling. |
-| **Large folders & previews** | Bounded indexed/paginated listings, bounded text/CSV preview windows, safer image decoding, EPUB reader progress. |
-| **Security & administration** | Persistent revocable application sessions, per-device sign-out, integration diagnostics, package/runtime visibility and resource limits. |
+| Task | What you can do in 4.0.2 |
+| --- | --- |
+| Resume a large transfer | Reselect the original file to verify the bytes already on the server. Compare conflicting text, keep both copies or replace with history. Prepare a ZIP once and resume downloading it. |
+| Recover a file | Restore a deleted folder from the recycle bin or an overwritten file from version history. See how retained copies, uploads and archives count toward a quota. |
+| Find files | Build a metadata index for your scope, filter by folder, name, type and size, then pin frequent results to Favorites. |
+| Request uploads | Give guests an expiring upload-only link to a folder. Limit extensions, file count and bytes. Review submissions, rotate a link or revoke it. Erugo invitations remain a separate option. |
+| Automate work | Issue a scoped, expiring API token and use the [Python client](docs/transfers.md) for resumable transfers, SHA-256 checks, batch retries and job status. |
+| Review security | Inspect scan results for the current file version, rescan quarantined files and test saved integrations. Set an explicit policy for oversized uploads. |
+| Choose storage | Keep local disk or use an [S3-compatible backend](docs/object-storage.md) with a dedicated prefix and local metadata. Switching backends leaves existing files on disk. |
 
-**Important limits:** An Erugo outbound upload is *not* resumable mid-request; a prepared folder can survive a retry, but the upload to Erugo starts again. Application version history is not a replacement for a filesystem backup. Existing tokens and external sessions have different lifetimes; validate your own deployment. See [FULL_ENHANCEMENTS_RELEASE.md](FULL_ENHANCEMENTS_RELEASE.md).
+ConvertX conversions, Collabora Online editing over WOPI, ClamAV scanning and Erugo sharing are optional. See the [integration guide](docs/integrations.md) for requirements and connection tests.
 
-## Install or upgrade
+## Start a fresh instance with Docker Compose
 
-**Fresh installation (from this repository):** follow [Installation — Docker or Linux systemd](docs/INSTALL_3.3.1.md). The Docker build uses `Dockerfile.source`, not the release-image `Dockerfile` that expects an already-built executable. Run `docker compose build` or build the native frontend first, using the documented Node 26 / pnpm 12 / Go 1.27 toolchain.
+For an **existing installation**, [check your volumes and make a backup first](docs/installation.md#upgrade-an-existing-installation). The 4.0.2 defaults differ from the 3.3.1 Compose example.
+
+For a new local instance, use Docker with BuildKit and Compose v2. The commands below build this fork from the release tag and bind to the local machine.
 
 ```bash
-docker run -d \
-  --name filebrowser \
-  --restart unless-stopped \
-  -p 8000:80 \
-  -v filebrowser_data:/srv \
-  -v filebrowser_db:/database \
-  -v filebrowser_config:/config \
-  kosztyk/filebrowser:3.3.1
+git clone --branch V4.0.2 --depth 1 https://github.com/Kosztyk/filebrowser.git
+cd filebrowser
+echo 'FILEBROWSER_PORT=127.0.0.1:8000' > .env
+docker compose up -d --build --wait filebrowser
+docker compose logs filebrowser 2>&1 | grep 'randomly generated password'
 ```
 
-### Default credentials
+Open [http://127.0.0.1:8000](http://127.0.0.1:8000). On an empty database, sign in as `admin` using the password from the log and change it immediately. Treat the log as private. Existing databases retain their accounts.
 
-**Default user:** `admin`
+The [Compose file](docker-compose.yaml) uses [Dockerfile.source](Dockerfile.source). Without a port override it publishes port **8000 on all interfaces**. Keep the loopback binding for a local reverse proxy. File Browser runs independently of the optional Redis service.
 
-**Find initial password:**
+## Choose a release file
 
-```bash
-docker logs filebrowser 2>&1 | grep "initialized with randomly generated password"
-```
+Download your asset and `SHA256SUMS` from [V4.0.2](https://github.com/Kosztyk/filebrowser/releases/tag/V4.0.2). GitHub’s automatic source archives omit compiled programs.
 
-The command returns:
+| Release file | Use it for |
+| --- | --- |
+| `filebrowser-4.0.2-full.zip` | [Source and offline Compose](docs/installation.md), built web assets, Linux binaries, native tools and documentation in one folder |
+| `filebrowser-jail-4.0.2.zip` | [In-place systemd jail upgrade and rollback](native-install/jail/README.md) from `v3.3.1/directory-fix` |
+| `linux-amd64-filebrowser.tar.gz` or `linux-arm64-filebrowser.tar.gz` | [Native Linux installation](NATIVE_INSTALL.md) with the web interface embedded |
 
-User 'admin' initialized with randomly generated password: XXXXXXXXXXXX
+## Build from source
 
-### Reset password
-
-Stop File Browser before resetting its password:
-
-```bash
-docker stop filebrowser
-```
-
-Then run:
+Use Go 1.27.5, Node.js 26.13.0, pnpm 12.16.1 and Task 3.54.0 in a clean checkout. The release marker is `VERSION.txt` so case-insensitive filesystems can also store `version/version.go`.
 
 ```bash
-docker run --rm \
-  -v filebrowser_db:/database \
-  -v filebrowser_config:/config \
-  --entrypoint /bin/filebrowser \
-  kosztyk/filebrowser:3.3.1 \
-  --config=/config/settings.json users update admin \
-  --password 'YourNewSecurePassword123!'
-```
-
-Restart File Browser:
-
-```bash
-docker start filebrowser
-```
-
-
-**Upgrade:** follow [3.3.1 upgrade and rollback](docs/INSTALL_3.3.1.md#upgrade-an-existing-installation). Preserve your **database, upload journal, journal artifacts, configuration, environment, systemd unit and data mounts**. Do not replace a running binary before backups or migrate a production database using the test-machine-only installer.
-
-**Integrations:** see [Integration setup, API checks and troubleshooting](docs/INTEGRATIONS_3.3.1.md) and the [sanitized six-service Compose example](deploy/examples/compose.integrations.yaml). A matching [.env.example](deploy/examples/.env.example) contains placeholders, no real passwords, IP addresses or API tokens. The individual vendor containers are optional; File Browser works without them.
-
-Quick links: [Release changes](CHANGELOG_CUSTOM.md) · [Detailed enhancements](FULL_ENHANCEMENTS_RELEASE.md) · [3.3.1 directory corrections](DIRECTORY_UI_RELEASE.md) · [Upstream-compatible documentation](docs/README.md) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md).
-
-## Build requirements
-
-- Node.js **26.13.0**, pnpm **12.16.1** for the frontend.
-- Go **1.27.x** for the backend (module requirement Go 1.27).
-- Docker with BuildKit when using `Dockerfile.source`, or a supported Linux host for native systemd installation.
-
-```bash
-# Linux/macOS with the matching prerequisites installed
-cd frontend
-pnpm install --frozen-lockfile
-pnpm run build
-cd ..
-CGO_ENABLED=0 go build -buildvcs=false -trimpath \
-  -ldflags='-s -w -X github.com/filebrowser/filebrowser/v2/version.Version=3.3.1' \
-  -o filebrowser .
+task build
 ./filebrowser version
+go test -race -count=1 ./...
 ```
 
-Prebuilt Linux amd64/arm64 binaries are provided in the uploaded 3.3.1 distribution archive; they are not produced by a regular source checkout and should not be mistaken for a signed GitHub release. The bundled `native-install/install_test.py` targets a **specific test-machine layout**; it is not a generic production migration script.
+See [build and packaging](docs/build.md) for the full check list, release layout and checksum verification.
 
-## Security model
+## Security
 
-File Browser manages files with the permissions of its service account. Use a reverse proxy with TLS and independent authentication for remote access; keep the optional command runner disabled; avoid `root` and privileged containers; restrict access to ClamAV, ConvertX, Erugo and Collabora APIs. Persistent session revocation is an addition in this fork, but it does not retract already-transmitted data and does not imply independent security auditing. Do not reuse example credentials. Consult [SECURITY.md](SECURITY.md) and upstream [security advisories](https://github.com/filebrowser/filebrowser/security/advisories).
+Run with the minimum filesystem permissions needed. Keep the command runner disabled, limit access to service APIs and use TLS and authentication for remote access. Protect the database, transfer journal and configuration separately from the served files. Follow the [security policy](SECURITY.md) and review [upstream advisories](https://github.com/filebrowser/filebrowser/security/advisories).
 
-## License and provenance
-
-Apache License 2.0, copyright File Browser contributors. This fork incorporates the original [File Browser](https://github.com/filebrowser/filebrowser) project, which is archived, with additional custom work. Upstream documentation and changelog are retained for historical reference; fork-specific release notes appear above.
+[Release notes](docs/releases/4.0.2.md) · [Fork changelog](CHANGELOG_CUSTOM.md) · [Contributing](CONTRIBUTING.md) · [Apache License 2.0](LICENSE)

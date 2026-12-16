@@ -69,7 +69,7 @@ filebrowser [flags]
       --noauth                         use the noauth auther when using quick setup
       --password string                hashed password for the first user when using quick setup
   -p, --port string                    port to listen on (default "8080")
-      --redisCacheUrl string           redis cache URL (for multi-instance deployments), e.g. redis://user:pass@host:port
+      --redisCacheUrl string           deprecated, ignored. Transfers use the local single-writer journal
   -r, --root string                    root to prepend to relative paths (default ".")
       --socket string                  socket to listen to (cannot be used with address, port, cert nor key flags)
       --socketPerm uint32              unix socket file permissions (default 438)
@@ -86,4 +86,3 @@ filebrowser [flags]
 * [filebrowser rules](filebrowser-rules.md)	 - Rules management utility
 * [filebrowser users](filebrowser-users.md)	 - Users management utility
 * [filebrowser version](filebrowser-version.md)	 - Print the version number
-

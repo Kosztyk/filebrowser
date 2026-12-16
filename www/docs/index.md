@@ -1,59 +1,13 @@
-<style>
-.md-content .md-typeset h1 {
-    display: none;
-}
-</style>
+# File Browser 4.0.2
 
-<p align="center">
-  <img src="https://raw.githubusercontent.com/filebrowser/filebrowser/master/branding/banner.png" width="550"/>
-</p>
+Browse, share and manage files on your server from a web browser. This guide covers the [Kosztyk fork](https://github.com/Kosztyk/filebrowser).
 
-> [!WARNING]
->
-> This project is on **maintenance-only** mode. For more information, read the information on [GitHub](https://github.com/filebrowser/filebrowser#project-status).
+## Start here
 
-![Preview](static/example.gif)
+- [Install File Browser or upgrade an existing server](installation.md). Check the port and volumes first, especially when upgrading from 3.3.1.
+- [Explore Workspace](workspace.md). Resume a transfer, recover deleted files, review storage or create an upload-only link.
+- [Use the transfer client](transfers.md). Automate uploads and downloads with a scoped token.
+- [Connect external services](integrations.md). Test Erugo, ConvertX, ClamAV and Collabora Online.
+- [Plan S3-compatible storage](object-storage.md). Check provider capabilities, local metadata requirements and backup procedures.
 
-File Browser provides a file managing interface within a specified directory and it can be used to upload, delete, preview and edit your files. It is a **create-your-own-cloud**-kind of software where you can just install it on your server, direct it to a path and access your files through a nice web interface.
-
-## Features
-
-<div class="grid cards" markdown>
-
--   **Easy Login System**
-
-    ---
-
-    ![](./static/1.jpg)
-
--   **Sleek Interface**
-
-    ---
-
-    ![](./static/2.jpg)
-
--   **User Management**
-
-    ---
-
-    ![](./static/3.jpg)
-
--   **File Editing**
-
-    ---
-
-    ![](./static/4.jpg)
-
--   **Custom Commands**
-
-    ---
-
-    ![](./static/5.jpg)
-
--   **Customization**
-
-    ---
-
-    ![](./static/6.jpg)
-
-</div>
+[Download the release](https://github.com/Kosztyk/filebrowser/releases/tag/V4.0.2) · [Read the release notes](https://github.com/Kosztyk/filebrowser/blob/V4.0.2/docs/releases/4.0.2.md) · [Review the security policy](security.md)

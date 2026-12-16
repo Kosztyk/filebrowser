@@ -208,10 +208,10 @@ var sharePostHandler = withPermShare(func(w http.ResponseWriter, r *http.Request
 
 	if d.settings.Erugo.Enabled {
 		if body.Password != "" {
-			return http.StatusBadRequest, errors.New("Erugo does not support a File Browser link password")
+			return http.StatusBadRequest, errors.New("a File Browser link password cannot be used with Erugo")
 		}
 		if d.features == nil {
-			return http.StatusServiceUnavailable, errors.New("Erugo sharing requires the job manager")
+			return http.StatusServiceUnavailable, errors.New("sharing through Erugo requires the job manager")
 		}
 		path := cleanFileBrowserPath(r.URL.Path)
 		var versions []string

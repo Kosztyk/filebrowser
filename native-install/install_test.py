@@ -23,6 +23,8 @@ def selected_binary():
         raise RuntimeError("Packaged executables support Linux amd64 and arm64; build from source for this CPU")
     name = "linux-" + arch + "/filebrowser"
     binary = PACKAGE / name
+    if not (PACKAGE / "binaries.json").is_file() or not binary.is_file():
+        raise RuntimeError("Extract filebrowser-4.0.2-full.zip from the GitHub release to use the native installer")
     manifest = json.loads((PACKAGE / "binaries.json").read_text())
     if manifest.get("version") != "4.0.2" or migration.sha256(binary) != manifest["binaries"].get(name):
         raise RuntimeError("The packaged executable checksum is invalid")

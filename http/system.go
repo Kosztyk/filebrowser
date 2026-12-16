@@ -192,7 +192,7 @@ func runDiagnostic(ctx context.Context, d *data, diag *integrationDiagnostic) er
 			}
 		}
 		if len(extensions) == 0 {
-			return errors.New("Collabora discovery returned no supported view or edit actions")
+			return errors.New("the Collabora discovery returned no supported view or edit actions")
 		}
 		slices.Sort(extensions)
 		caps["extensions"] = slices.Compact(extensions)

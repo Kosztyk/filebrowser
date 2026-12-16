@@ -1,0 +1,12 @@
+**
+!native-install/linux-amd64/filebrowser
+!native-install/linux-arm64/filebrowser
+!docker/common/defaults/settings.json
+!runtime/init/linux-amd64/fb-init
+!runtime/init/linux-arm64/fb-init
+!runtime/identity/**
+!runtime/etc/**
+!runtime/writable.tar
+!runtime/zoneinfo.zip
+**/.DS_Store
+**/._*

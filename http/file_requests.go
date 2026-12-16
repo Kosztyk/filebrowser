@@ -245,12 +245,12 @@ var requestsHandler = withUser(func(w http.ResponseWriter, r *http.Request, d *d
 		if e := decodeBody(w, r, &input); e != nil {
 			return http.StatusBadRequest, e
 		}
-		v, cap, e := d.features.newRequest(d, input)
+		v, capability, e := d.features.newRequest(d, input)
 		if e != nil {
 			return errToStatus(e), e
 		}
 		w.WriteHeader(http.StatusCreated)
-		return renderJSON(w, r, map[string]any{"request": v, "link": strings.TrimRight(d.server.BaseURL, "/") + "/request/" + cap})
+		return renderJSON(w, r, map[string]any{"request": v, "link": strings.TrimRight(d.server.BaseURL, "/") + "/request/" + capability})
 	}
 	var v FileRequest
 	e := d.features.m.journal.View(func(tx *bolt.Tx) error { var e error; v, e = loadRequest(tx, id); return e })
@@ -378,18 +378,18 @@ func publicRequestData(w http.ResponseWriter, r *http.Request, d *data) (FileReq
 	if d.features == nil {
 		return FileRequest{}, nil, http.StatusServiceUnavailable
 	}
-	cap := strings.Split(mux.Vars(r)["cap"], ".")
-	if len(cap) != 2 || !validUploadID(cap[0]) || len(cap[1]) != 64 {
+	parts := strings.Split(mux.Vars(r)["cap"], ".")
+	if len(parts) != 2 || !validUploadID(parts[0]) || len(parts[1]) != 64 {
 		return FileRequest{}, nil, http.StatusNotFound
 	}
 	var v FileRequest
 	e := d.features.m.journal.Update(func(tx *bolt.Tx) error {
 		var e error
-		v, e = loadRequest(tx, cap[0])
+		v, e = loadRequest(tx, parts[0])
 		if e != nil {
 			return e
 		}
-		if v.Revoked || time.Now().After(v.Expires) || subtle.ConstantTimeCompare([]byte(v.Hash), []byte(credentialHash(cap[1]))) != 1 {
+		if v.Revoked || time.Now().After(v.Expires) || subtle.ConstantTimeCompare([]byte(v.Hash), []byte(credentialHash(parts[1]))) != 1 {
 			return os.ErrPermission
 		}
 		window := time.Now().Unix() / 60

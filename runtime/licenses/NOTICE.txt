@@ -1,0 +1,9 @@
+The File Browser source and native binaries are supplied with LICENSE.
+runtime/etc/ssl/certs/ca-certificates.crt contains the Mozilla roots selected in
+the build system ca-certificates package. Only certificates under mozilla/ are included.
+See ca-certificates.txt and MPL-2.0.txt. Mozilla source is available at
+https://hg.mozilla.org/projects/nss/file/tip/lib/ckfw/builtins/certdata.txt
+runtime/etc/mime.types is provided by Debian media-types. See media-types.txt.
+runtime/zoneinfo.zip is Go 1.27.5 lib/time/zoneinfo.zip, based on the IANA time
+zone database. See Go.txt and https://www.iana.org/time-zones.
+The Go runtime notices for the bundled helper are in runtime/init/.

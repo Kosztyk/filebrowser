@@ -223,7 +223,7 @@ func probeErugo(ctx context.Context, cfg settings.Erugo, diag *integrationDiagno
 	}
 	if json.Unmarshal(healthBody, &health) == nil {
 		if (health.Success != nil && !*health.Success) || strings.EqualFold(health.Status, "error") || strings.EqualFold(health.Status, "unhealthy") {
-			return errors.New("Erugo health endpoint reported failure")
+			return errors.New("the Erugo health endpoint reported failure")
 		}
 	}
 
@@ -248,7 +248,7 @@ func probeErugo(ctx context.Context, cfg settings.Erugo, diag *integrationDiagno
 	defer probeRes.Body.Close()
 	responseBody, readErr := io.ReadAll(io.LimitReader(probeRes.Body, 4096))
 	if readErr != nil || erugoHTMLResponse(probeRes, responseBody) {
-		return errors.New("Erugo share route did not return an API response")
+		return errors.New("the Erugo share route did not return an API response")
 	}
 
 	switch probeRes.StatusCode {
@@ -257,10 +257,10 @@ func probeErugo(ctx context.Context, cfg settings.Erugo, diag *integrationDiagno
 	case http.StatusUnauthorized, http.StatusForbidden:
 		return fmt.Errorf("erugo rejected the API token with HTTP %d", probeRes.StatusCode)
 	case http.StatusNotFound:
-		return errors.New("Erugo share route was not found (HTTP 404)")
+		return errors.New("the Erugo share route was not found (HTTP 404)")
 	default:
 		if probeRes.StatusCode < 200 || probeRes.StatusCode >= 300 {
-			return fmt.Errorf("Erugo share route returned HTTP %d", probeRes.StatusCode)
+			return fmt.Errorf("the Erugo share route returned HTTP %d", probeRes.StatusCode)
 		}
 	}
 
@@ -279,7 +279,7 @@ func probeErugo(ctx context.Context, cfg settings.Erugo, diag *integrationDiagno
 	defer reverseRes.Body.Close()
 	reverseBody, readErr := io.ReadAll(io.LimitReader(reverseRes.Body, 4096))
 	if readErr != nil || erugoHTMLResponse(reverseRes, reverseBody) {
-		return errors.New("Erugo reverse-share route did not return an API response")
+		return errors.New("the Erugo reverse-share route did not return an API response")
 	}
 	switch reverseRes.StatusCode {
 	case http.StatusBadRequest, http.StatusUnprocessableEntity:
@@ -287,12 +287,12 @@ func probeErugo(ctx context.Context, cfg settings.Erugo, diag *integrationDiagno
 	case http.StatusUnauthorized, http.StatusForbidden:
 		return fmt.Errorf("erugo rejected the API token for reverse shares with HTTP %d", reverseRes.StatusCode)
 	case http.StatusNotFound:
-		return errors.New("Erugo reverse-share route was not found (HTTP 404)")
+		return errors.New("the Erugo reverse-share route was not found (HTTP 404)")
 	}
 	if reverseRes.StatusCode >= 200 && reverseRes.StatusCode < 300 {
 		return nil
 	}
-	return fmt.Errorf("Erugo reverse-share route returned HTTP %d", reverseRes.StatusCode)
+	return fmt.Errorf("the Erugo reverse-share route returned HTTP %d", reverseRes.StatusCode)
 }
 
 func erugoHTMLResponse(res *http.Response, body []byte) bool {
@@ -487,7 +487,7 @@ func createErugoShare(ctx context.Context, d *data, requestedPath string, body s
 	// Only the multipart envelope is buffered. Both regular files and
 	// prepared archives are streamed once with their exact content length.
 	if jobState == nil || info.IsDir() != (jobState.prepared.ID != "") {
-		return nil, errors.New("Erugo source changed or was not prepared")
+		return nil, errors.New("the Erugo source changed or was not prepared")
 	}
 	prefix, suffix, contentType, err := buildErugoMultipartEnvelope(filename, body, cfg, shareName)
 	if err != nil {

@@ -1,0 +1,16 @@
+# Offline build for Linux amd64 or arm64. No base image or network fetch.
+FROM scratch
+ARG TARGETARCH
+ENV PATH=/bin UID=1000 GID=1000 HOME=/config ZONEINFO=/etc/zoneinfo.zip
+COPY --chmod=0755 native-install/linux-${TARGETARCH}/filebrowser /bin/filebrowser
+COPY --chmod=0755 runtime/init/linux-${TARGETARCH}/fb-init /bin/fb-init
+COPY runtime/etc/ /etc/
+COPY runtime/identity/ /etc/
+COPY runtime/zoneinfo.zip /etc/zoneinfo.zip
+COPY docker/common/defaults/settings.json /defaults/settings.json
+ADD --chown=1000:1000 runtime/writable.tar /
+USER 1000:1000
+VOLUME ["/srv", "/database", "/config"]
+EXPOSE 80
+HEALTHCHECK --start-period=10s --interval=10s --timeout=3s --retries=5 CMD ["/bin/fb-init", "health"]
+ENTRYPOINT ["/bin/fb-init"]

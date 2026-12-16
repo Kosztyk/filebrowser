@@ -48,6 +48,10 @@ func statNumber(i os.FileInfo, name string) int64 {
 		return -1
 	}
 	f := v.FieldByName(name)
+	if !f.IsValid() && (name == "Uid" || name == "Gid") {
+		// Virtual filesystems may capitalize these differently from syscall.Stat_t.
+		f = v.FieldByName(strings.ToUpper(name))
+	}
 	if !f.IsValid() {
 		return -1
 	}
@@ -59,7 +63,13 @@ func statNumber(i os.FileInfo, name string) int64 {
 	}
 	return -1
 }
-func DeviceID(i os.FileInfo) string { return fmt.Sprintf("%T:%d", i.Sys(), statNumber(i, "Dev")) }
+
+func DeviceID(i os.FileInfo) string {
+	if stat, ok := i.Sys().(interface{ FileBrowserDeviceID() string }); ok {
+		return stat.FileBrowserDeviceID()
+	}
+	return fmt.Sprintf("%T:%d", i.Sys(), statNumber(i, "Dev"))
+}
 
 type FileVersion struct {
 	Exists   bool

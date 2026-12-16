@@ -3,6 +3,7 @@ package objectstore
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path"
@@ -50,11 +51,21 @@ func (i fileInfo) Mode() os.FileMode  { return os.FileMode(i.n.Mode) }
 func (i fileInfo) ModTime() time.Time { return i.n.Modified }
 func (i fileInfo) IsDir() bool        { return i.Mode().IsDir() }
 func (i fileInfo) Sys() any {
-	return struct {
-		Dev, Ino uint64
-		Uid, Gid uint32
-	}{i.device, i.n.ID, uint32(i.n.UID), uint32(i.n.GID)}
+	return objectStat{Dev: i.device, Ino: i.n.ID, UID: uint32(i.n.UID), GID: uint32(i.n.GID)}
 }
+
+type objectStat struct {
+	Dev, Ino uint64
+	UID      uint32 `json:"Uid"`
+	GID      uint32 `json:"Gid"`
+}
+
+// FileBrowserDeviceID preserves the original anonymous stat type in persisted
+// identities for file requests, scoped tokens and in-progress uploads.
+func (s objectStat) FileBrowserDeviceID() string {
+	return fmt.Sprintf("struct { Dev uint64; Ino uint64; Uid uint32; Gid uint32 }:%d", int64(s.Dev))
+}
+
 func (f *FS) touchParent(tx *bolt.Tx, key string) error {
 	parent := path.Dir(key)
 	var n node

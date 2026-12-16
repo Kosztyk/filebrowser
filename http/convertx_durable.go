@@ -48,9 +48,10 @@ func (f *featureRuntime) convert(ctx context.Context, j *Job, d *data, p *conver
 		j.Upstream = submit
 		if e = f.change(j.ID, func(c *Job) error {
 			c.Upstream = submit
-			if c.State == "running" {
+			switch c.State {
+			case "running":
 				c.Phase = "processing"
-			} else if c.State == "needs_review" {
+			case "needs_review":
 				c.State = "cancelled"
 				c.Message = "Cancelled locally. ConvertX accepted the submission."
 			}

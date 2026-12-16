@@ -81,7 +81,7 @@ func decodeJob(b []byte) (Job, error) {
 	j.APIID = d.APIID
 	j.Paths = d.Paths
 	if len(j.Paths) == 0 {
-		j.Paths = payloadPaths(j.Kind, j.Payload)
+		j.Paths = payloadPaths(j.Payload)
 	}
 	j.Pending = d.Pending
 	j.Published = d.Published
@@ -289,7 +289,7 @@ func (f *featureRuntime) submit(d *data, kind string, payload any, paths []strin
 	if active >= d.settings.Work.Effective().MaxJobs {
 		return Job{}, errors.New("background queue capacity reached")
 	}
-	j := Job{APIID: apiID, Paths: jobPaths(paths, payloadPaths(kind, raw)), ID: newFileActionJobID(), Kind: kind, Owner: d.user.ID, Scope: scope, State: "queued", Phase: "queued", Payload: raw, Key: key, Created: time.Now(), Updated: time.Now(), Versions: map[string]files.FileVersion{}}
+	j := Job{APIID: apiID, Paths: jobPaths(paths, payloadPaths(raw)), ID: newFileActionJobID(), Kind: kind, Owner: d.user.ID, Scope: scope, State: "queued", Phase: "queued", Payload: raw, Key: key, Created: time.Now(), Updated: time.Now(), Versions: map[string]files.FileVersion{}}
 	j.integrationPolicy = jobIntegrationPolicy(d, kind)
 	for _, p := range paths {
 		v, e := files.Version(d.user.Fs, p)

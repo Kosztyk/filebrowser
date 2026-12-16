@@ -109,7 +109,7 @@ type policyFile struct {
 func (f *policyFile) write(p []byte, off int64, at bool) (int, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	info, e := f.File.Stat()
+	info, e := f.Stat()
 	if e != nil {
 		return 0, e
 	}
@@ -117,7 +117,7 @@ func (f *policyFile) write(p []byte, off int64, at bool) (int, error) {
 		if f.append {
 			off = info.Size()
 		} else {
-			off, e = f.File.Seek(0, io.SeekCurrent)
+			off, e = f.Seek(0, io.SeekCurrent)
 			if e != nil {
 				return 0, e
 			}
@@ -147,7 +147,7 @@ func (f *policyFile) WriteString(s string) (int, error)        { return f.Write(
 func (f *policyFile) Truncate(n int64) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	i, e := f.File.Stat()
+	i, e := f.Stat()
 	if e != nil {
 		return e
 	}

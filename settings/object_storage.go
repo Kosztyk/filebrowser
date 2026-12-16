@@ -74,7 +74,8 @@ func (c ObjectStorage) Validate() error {
 	}
 	c = c.Effective()
 	u, e := url.Parse(c.Endpoint)
-	if e != nil || u.Hostname() == "" || u.ForceQuery || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Path != "" && u.Path != "/" || u.Scheme != "https" && !(u.Scheme == "http" && c.AllowHTTP) {
+	if e != nil || u.Hostname() == "" || u.ForceQuery || u.User != nil || u.RawQuery != "" || u.Fragment != "" ||
+		u.Path != "" && u.Path != "/" || u.Scheme != "https" && (u.Scheme != "http" || !c.AllowHTTP) {
 		return errors.New("S3 endpoint must use HTTPS, or HTTP explicitly enabled for a trusted endpoint")
 	}
 	if !regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`).MatchString(c.Bucket) {

@@ -552,7 +552,7 @@ func fetchCollaboraDiscovery(ctx context.Context, collaboraURL string) (*collabo
 		app.Actions = valid
 	}
 	if accepted == 0 && rejected > 0 {
-		return nil, errors.New("Collabora discovery must advertise the configured editor origin. Check server_name and proxy TLS settings")
+		return nil, errors.New("the Collabora discovery response must advertise the configured editor origin. Check server_name and proxy TLS settings")
 	}
 	discovery.serverVersion = res.Header.Get("X-Collabora-Version")
 	return &discovery, nil

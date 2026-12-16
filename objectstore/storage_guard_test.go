@@ -51,7 +51,7 @@ func TestS3CredentialRolesAndOperatorPolicy(t *testing.T) {
 
 func TestS3SignedClientRejectsRedirect(t *testing.T) {
 	var calls atomic.Int32
-	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls.Add(1) }))
+	other := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { calls.Add(1) }))
 	defer other.Close()
 	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, other.URL, http.StatusTemporaryRedirect)

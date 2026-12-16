@@ -180,13 +180,13 @@ func TestProductInboxQuotaIdempotencyRestartAndRotation(t *testing.T) {
 	if e := os.Mkdir(filepath.Join(root, "inbox"), 0700); e != nil {
 		t.Fatal(e)
 	}
-	request, cap, e := f.newRequest(d, FileRequest{Title: "Send files", Destination: "/inbox", MaxBytes: 12, MaxFileBytes: 8, MaxFiles: 2, AllowedExtensions: []string{"txt"}})
+	request, capability, e := f.newRequest(d, FileRequest{Title: "Send files", Destination: "/inbox", MaxBytes: 12, MaxFileBytes: 8, MaxFiles: 2, AllowedExtensions: []string{"txt"}})
 	if e != nil {
 		t.Fatal(e)
 	}
-	vars := map[string]string{"cap": cap}
+	vars := map[string]string{"cap": capability}
 	headers := map[string]string{"Upload-Length": "8", "Upload-Metadata": "filename " + base64.StdEncoding.EncodeToString([]byte("file.txt")), "Idempotency-Key": "first"}
-	path := "/api/requests/public/" + cap + "/uploads"
+	path := "/api/requests/public/" + capability + "/uploads"
 	w := productCall(t, publicRequestUpload, d, "POST", path, nil, vars, headers, true)
 	if w.Code != 201 {
 		t.Fatal(w.Code, w.Body.String())

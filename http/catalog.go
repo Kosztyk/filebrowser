@@ -45,10 +45,10 @@ type CatalogItem struct {
 }
 
 func catalogPolicy(d *data) string {
-	copy := *d
-	copy.apiCredential = nil
-	copy.capabilityPath = ""
-	return directoryPolicy(&copy)
+	policyData := *d
+	policyData.apiCredential = nil
+	policyData.capabilityPath = ""
+	return directoryPolicy(&policyData)
 }
 func catalogKey(d *data) string { return fmt.Sprintf("%d:%s", d.user.ID, credentialHash(scopeOf(d))) }
 func loadCatalog(tx *bolt.Tx, d *data) (catalogMeta, error) {
@@ -228,7 +228,10 @@ func (f *featureRuntime) updateCatalog(ctx context.Context, d *data) error {
 		if e = ctx.Err(); e != nil {
 			return e
 		}
-		if !strings.Contains(" write publish mkdir rename delete trash restore quarantine purge ", " "+a.Kind+" ") {
+		switch a.Kind {
+		case "write", "publish", "mkdir", "rename", "delete", "trash", "restore", "quarantine", "purge":
+			// Only filesystem mutations affect the catalog.
+		default:
 			continue
 		}
 		absolute := filepath.Join(a.Scope, a.Path)

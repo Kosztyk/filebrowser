@@ -290,9 +290,9 @@
     "shareManagement": "分享管理",
     "shareDeleted": "分享已删除！",
     "singleClick": "单击打开文件/文件夹",
-    "sunsetBody": "This project is being wound down. It is archived on 2026-09-01, after which there will be no further releases, bug fixes, or security fixes. Existing releases and Docker images stay online. Do not expose this instance directly to the internet without authentication in front of it.",
-    "sunsetLink": "Read the project status, known unfixed security issues, and hardening guidance",
-    "sunsetTitle": "File Browser is being archived",
+    "sunsetBody": "Kosztyk/filebrowser 独立于已归档的上游项目进行维护。请查看上游项目的安全公告，并使用 TLS 和身份验证保护网络访问。",
+    "sunsetLink": "阅读安全策略",
+    "sunsetTitle": "关于此版本的 File Browser",
     "themes": {
       "default": "系统默认",
       "dark": "深色",

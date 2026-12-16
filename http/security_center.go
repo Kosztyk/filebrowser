@@ -109,15 +109,20 @@ func (f *featureRuntime) recordUploadScan(d *data, r uploadRecord) error {
 		}
 	}
 	if r.Status == "ready" || r.Status == "cancelled" || r.Status == "expired" {
-		if v, e := f.getRetained("quarantine", r.ID); e == nil {
-			if r.Status == "ready" {
-				v.State = "restored"
-				v.RestoredPath = r.Path
-			} else {
-				v.State = "purged"
-			}
-			_ = f.saveRetained(v)
+		v, err := f.getRetained("quarantine", r.ID)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
 		}
+		if err != nil {
+			return err
+		}
+		if r.Status == "ready" {
+			v.State = "restored"
+			v.RestoredPath = r.Path
+		} else {
+			v.State = "purged"
+		}
+		return f.saveRetained(v)
 	}
 	return nil
 }
@@ -159,7 +164,8 @@ func (f *featureRuntime) scanTree(ctx context.Context, j *Job, d *data, path str
 			scanErr = nil
 		}
 		record := FileSecurity{Path: filepath.ToSlash(p), Owner: d.user.ID, Scope: scopeOf(d), Version: before, Scan: scan, Checked: time.Now().UTC(), JobID: j.ID, Policy: scanPolicy(d), Current: before == after}
-		if scan.Status == "infected" {
+		switch {
+		case scan.Status == "infected":
 			infected++
 			// Block reads as soon as the scanner reports a threat, including
 			// while a potentially slow automatic quarantine is attempted.
@@ -187,9 +193,9 @@ func (f *featureRuntime) scanTree(ctx context.Context, j *Job, d *data, path str
 					record.Scan.Message += "; automatic quarantine could not move this version"
 				}
 			}
-		} else if scanErr != nil || scan.Status == "error" || scan.Status == "unknown" {
+		case scanErr != nil || scan.Status == "error" || scan.Status == "unknown":
 			failed++
-		} else if scan.Status != "clean" {
+		case scan.Status != "clean":
 			skipped++
 		}
 		if e = f.saveSecurity(record); e != nil {

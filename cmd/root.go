@@ -198,10 +198,9 @@ user created with the credentials from options "username" and "password".`,
 		}
 		setupLog(server.Log)
 
-		log.Println("NOTICE: File Browser is being wound down.")
-		log.Println("NOTICE: The project is archived on 2026-09-01, after which there will be no")
-		log.Println("NOTICE: further releases and no security fixes. Known unfixed issues are at")
-		log.Println("NOTICE: https://github.com/filebrowser/filebrowser/security/advisories")
+		log.Println("Kosztyk/filebrowser is maintained separately from the archived upstream project.")
+		log.Println("Review the fork security guidance at https://github.com/Kosztyk/filebrowser/security/policy")
+		log.Println("Upstream advisories: https://github.com/filebrowser/filebrowser/security/advisories")
 
 		root, err := filepath.Abs(server.Root)
 		if err != nil {
@@ -212,7 +211,7 @@ user created with the credentials from options "username" and "password".`,
 		if err != nil {
 			return err
 		}
-		appSettings, err := st.Storage.Settings.Get()
+		appSettings, err := st.Settings.Get()
 		if err != nil {
 			return err
 		}
@@ -230,7 +229,7 @@ user created with the credentials from options "username" and "password".`,
 			defer backend.Close()
 			unregister := files.RegisterBackend(server.Root, backend)
 			defer unregister()
-			all, e := st.Storage.Users.Gets(server.Root, false)
+			all, e := st.Users.Gets(server.Root, false)
 			if e != nil {
 				return e
 			}

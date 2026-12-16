@@ -344,9 +344,9 @@
     "shareManagement": "Share Management",
     "shareDeleted": "Share deleted!",
     "singleClick": "Use single clicks to open files and directories",
-    "sunsetBody": "This project is being wound down. It is archived on 2026-09-01, after which there will be no further releases, bug fixes, or security fixes. Existing releases and Docker images stay online. Do not expose this instance directly to the internet without authentication in front of it.",
-    "sunsetLink": "Read the project status, known unfixed security issues, and hardening guidance",
-    "sunsetTitle": "File Browser is being archived",
+    "sunsetBody": "Kosztyk/filebrowser is maintained separately from the archived upstream project. Review upstream advisories and protect network access with TLS and authentication.",
+    "sunsetLink": "Read the security policy",
+    "sunsetTitle": "About this File Browser fork",
     "themes": {
       "default": "System default",
       "dark": "Dark",

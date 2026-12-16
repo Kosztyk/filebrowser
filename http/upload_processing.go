@@ -228,7 +228,9 @@ func (m *UploadManager) process(ctx context.Context, e *uploadEntry, r uploadRec
 		log.Printf("upload published; final checkpoint will be reconciled: %v", err)
 	}
 	if m.product != nil {
-		m.product.recordUploadScan(latest, r)
+		if scanErr := m.product.recordUploadScan(latest, r); scanErr != nil {
+			log.Printf("published upload quarantine update failed (%T)", scanErr)
+		}
 	}
 }
 func (m *UploadManager) expire() { m.expireUploads("") }

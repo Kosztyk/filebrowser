@@ -319,7 +319,9 @@ func (m *UploadManager) remove(entry *uploadEntry) error {
 	if m.product != nil {
 		m.product.uploadAccounting(entry.record)
 		if d, e := m.dataFor(entry.record); e == nil {
-			m.product.recordUploadScan(d, entry.record)
+			if err := m.product.recordUploadScan(d, entry.record); err != nil {
+				log.Printf("expired upload quarantine update failed (%T)", err)
+			}
 		}
 	}
 	return nil
@@ -955,7 +957,9 @@ func (m *UploadManager) Cancel(id string, d *data) error {
 	fs := m.recordFs(r)
 	defer files.ReleaseWrite(fs, r.Path, r.Token)
 	if m.product != nil {
-		m.product.recordUploadScan(d, r)
+		if scanErr := m.product.recordUploadScan(d, r); scanErr != nil {
+			log.Printf("cancelled upload quarantine update failed (%T)", scanErr)
+		}
 	}
 	err = fs.Remove(r.Stage)
 	if os.IsNotExist(err) {

@@ -127,8 +127,27 @@ jobs:
       - run: python3 validation/cli_edges.py
       - run: python3 validation/smoke-transfer.py
 
+  container:
+    name: Compose source build
+    runs-on: ubuntu-latest
+    env:
+      FILEBROWSER_PORT: 127.0.0.1:8000
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: docker compose config --quiet
+      - run: docker compose build filebrowser
+      - name: Start and verify the source image
+        run: |
+          docker compose up -d --no-build --pull never --wait --wait-timeout 90 filebrowser
+          curl --fail --silent --show-error http://127.0.0.1:8000/health
+          docker compose exec -T filebrowser /bin/filebrowser version | grep -Fx 'File Browser v4.0.2/docker-source'
+      - if: always()
+        run: docker compose down
+
   release:
-    name: Release
+    name: Publish configured Docker Hub image
     needs: ["lint-frontend", "test-frontend", "lint-backend", "test", "build", "docs"]
     permissions:
       contents: write

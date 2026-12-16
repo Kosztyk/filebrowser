@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -57,18 +58,27 @@ func TestS3NativeApplicationLifecycle(t *testing.T) {
 	var server *exec.Cmd
 	var output bytes.Buffer
 	stop := func() {
-		if server != nil {
-			_ = server.Process.Signal(os.Interrupt)
-			done := make(chan error, 1)
-			go func() { done <- server.Wait() }()
-			select {
-			case <-done:
-			case <-time.After(10 * time.Second):
-				server.Process.Kill()
-				<-done
-			}
-			server = nil
+		t.Helper()
+		if server == nil || server.Process == nil {
+			return
 		}
+		if err := server.Process.Signal(os.Interrupt); err != nil && !errors.Is(err, os.ErrProcessDone) {
+			t.Errorf("interrupt server: %v", err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- server.Wait() }()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("server exited unexpectedly: %v", err)
+			}
+		case <-time.After(10 * time.Second):
+			if err := server.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+				t.Errorf("kill server: %v", err)
+			}
+			t.Errorf("server shutdown timed out: %v", <-done)
+		}
+		server = nil
 	}
 	defer func() {
 		stop()
@@ -127,10 +137,7 @@ func TestS3NativeApplicationLifecycle(t *testing.T) {
 	if status != 201 {
 		t.Fatal(status, string(b))
 	}
-	location := h.Get("Location")
-	if strings.HasPrefix(location, base) {
-		location = strings.TrimPrefix(location, base)
-	}
+	location := strings.TrimPrefix(h.Get("Location"), base)
 	status, b, _ = call("PATCH", location, payload[:9<<20], map[string]string{"Tus-Resumable": "1.0.0", "Upload-Offset": "0", "Content-Type": "application/offset+octet-stream"})
 	if status != 204 {
 		t.Fatal(status, string(b))
@@ -145,7 +152,9 @@ func TestS3NativeApplicationLifecycle(t *testing.T) {
 		Offset int64  `json:"offset"`
 		Status string `json:"status"`
 	}
-	json.Unmarshal(b, &info)
+	if err := json.Unmarshal(b, &info); err != nil {
+		t.Fatal(err)
+	}
 	if info.Offset != 9<<20 {
 		t.Fatal(string(b))
 	}
@@ -155,7 +164,9 @@ func TestS3NativeApplicationLifecycle(t *testing.T) {
 	}
 	for i := 0; i < 100; i++ {
 		_, b, _ = call("GET", location, nil, nil)
-		json.Unmarshal(b, &info)
+		if err := json.Unmarshal(b, &info); err != nil {
+			t.Fatal(err)
+		}
 		if info.Status == "ready" {
 			break
 		}
@@ -192,7 +203,9 @@ func TestS3NativeApplicationLifecycle(t *testing.T) {
 			ID string `json:"id"`
 		} `json:"items"`
 	}
-	json.Unmarshal(b, &trash)
+	if err := json.Unmarshal(b, &trash); err != nil {
+		t.Fatal(err)
+	}
 	if len(trash.Items) != 1 {
 		t.Fatal(string(b))
 	}

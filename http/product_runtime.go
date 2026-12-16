@@ -203,7 +203,7 @@ var activityHandler = withUser(func(w http.ResponseWriter, r *http.Request, d *d
 		c := tx.Bucket([]byte("activity-v1")).Cursor()
 		k, v := c.Last()
 		if cursor != "" {
-			k, v = c.Seek([]byte(cursor))
+			k, _ = c.Seek([]byte(cursor))
 			if k == nil {
 				k, v = c.Last()
 			} else {

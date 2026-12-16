@@ -93,7 +93,7 @@ func TestRetentionMoveErrorPreservesCommittedBytes(t *testing.T) {
 	f, d, root, _ := productFixture(t)
 	fixtureFile(t, root, "draft", "one")
 	checkpoint := errors.New("simulated post-rename checkpoint failure")
-	d.user.Fs = files.WithPolicy(d.user.Fs, &files.Policy{Move: func(from, to string) (func(bool) error, error) {
+	d.user.Fs = files.WithPolicy(d.user.Fs, &files.Policy{Move: func(from, _ string) (func(bool) error, error) {
 		return func(success bool) error {
 			if success && from == "/draft" {
 				return checkpoint
@@ -138,7 +138,11 @@ func TestSecurityCachedVerdictNeedsPolicyApproval(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer stage.Abort()
+	t.Cleanup(func() {
+		if err := stage.Abort(); err != nil {
+			t.Errorf("abort staged file: %v", err)
+		}
+	})
 	if _, err = fd.WriteString("example"); err != nil {
 		t.Fatal(err)
 	}

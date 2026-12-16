@@ -280,7 +280,8 @@ func Import(ctx context.Context, cfg settings.ObjectStorage, dbPath, root, archi
 		if e != nil {
 			return e
 		}
-		if header.Typeflag != tar.TypeReg && header.Typeflag != tar.TypeRegA || header.Size < 0 || header.Size > 5*(1<<40) {
+		// tar.Reader normalizes legacy regular-file headers to TypeReg.
+		if header.Typeflag != tar.TypeReg || header.Size < 0 || header.Size > 5*(1<<40) {
 			return errors.New("invalid object archive member")
 		}
 		name := header.Name
@@ -297,7 +298,8 @@ func Import(ctx context.Context, cfg settings.ObjectStorage, dbPath, root, archi
 			observed[name] = backupEntry{Name: name}
 			continue
 		}
-		if name != "namespace.db" && !(strings.HasPrefix(name, "objects/") && len(name) == len("objects/")+64+len(".bin") && strings.HasSuffix(name, ".bin")) {
+		isObject := strings.HasPrefix(name, "objects/") && len(name) == len("objects/")+64+len(".bin") && strings.HasSuffix(name, ".bin")
+		if name != "namespace.db" && !isObject {
 			return errors.New("unexpected object archive path")
 		}
 		hash := sha256.New()

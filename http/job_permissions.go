@@ -35,7 +35,7 @@ func jobPaths(explicit, embedded []string) []string {
 	return paths
 }
 
-func payloadPaths(kind string, raw []byte) []string {
+func payloadPaths(raw []byte) []string {
 	var p any
 	if json.Unmarshal(raw, &p) != nil {
 		return nil
@@ -97,7 +97,7 @@ func jobVisible(d *data, j Job) bool {
 	}
 	paths := j.Paths
 	if len(paths) == 0 {
-		paths = payloadPaths(j.Kind, j.Payload)
+		paths = payloadPaths(j.Payload)
 	}
 	if len(paths) == 0 && (d.apiCredential != nil && d.apiCredential.Path != "/" || d.capabilityPath != "") {
 		return false

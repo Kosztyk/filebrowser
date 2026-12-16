@@ -17,7 +17,7 @@ import (
 
 func init() {
 	command := &cobra.Command{Use: "object-storage", Short: "Offline object namespace configuration, portable export and import (stop the service first)"}
-	configure := &cobra.Command{Use: "configure", Short: "Configure the optional object backend without starting the server", RunE: withViperAndStore(func(cmd *cobra.Command, _ []string, v *viper.Viper, st *store) error {
+	configure := &cobra.Command{Use: "configure", Short: "Configure the optional object backend without starting the server", RunE: withViperAndStore(func(cmd *cobra.Command, _ []string, _ *viper.Viper, st *store) error {
 		set, e := st.Settings.Get()
 		if e != nil {
 			return e

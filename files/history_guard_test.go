@@ -87,7 +87,7 @@ func TestHistoryRejectsSymlinkedPrivateParent(t *testing.T) {
 func TestAtomicCommitChecksStageAfterPublicationPolicy(t *testing.T) {
 	root := t.TempDir()
 	fs := NewFs(afero.NewOsFs(), root, false)
-	fs = WithPolicy(fs, &Policy{Publish: func(_ afero.Fs, stage, dest string, before FileVersion) error {
+	fs = WithPolicy(fs, &Policy{Publish: func(_ afero.Fs, stage, _ string, _ FileVersion) error {
 		return os.WriteFile(filepath.Join(root, stage), []byte("updated while publishing"), 0600)
 	}})
 	if _, err := AtomicWrite(fs, "/file", strings.NewReader("original"), 0600, 0700); !errors.Is(err, ErrWriteConflict) {

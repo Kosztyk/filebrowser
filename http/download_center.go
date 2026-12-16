@@ -91,7 +91,7 @@ var downloadListHandler = withUser(func(w http.ResponseWriter, r *http.Request, 
 	}
 	return renderJSON(w, r, out)
 })
-var downloadRemoveHandler = withUser(func(w http.ResponseWriter, r *http.Request, d *data) (int, error) {
+var downloadRemoveHandler = withUser(func(_ http.ResponseWriter, r *http.Request, d *data) (int, error) {
 	if e := requireRuntime(d); e != nil {
 		return http.StatusServiceUnavailable, e
 	}

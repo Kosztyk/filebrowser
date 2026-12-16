@@ -231,11 +231,11 @@ func TestInboxAdmissionRotationAndExpiry(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(root, "in"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	v, cap, err := f.newRequest(d, FileRequest{Title: "send", Destination: "/in", MaxBytes: 4, MaxFiles: 1, Expires: time.Now().UTC().Add(time.Hour)})
+	v, capability, err := f.newRequest(d, FileRequest{Title: "send", Destination: "/in", MaxBytes: 4, MaxFiles: 1, Expires: time.Now().UTC().Add(time.Hour)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	vars := map[string]string{"cap": cap}
+	vars := map[string]string{"cap": capability}
 	post := func(name, n string) *httptest.ResponseRecorder {
 		return productCall(t, publicRequestUpload, d, "POST", "/uploads", nil, vars, map[string]string{"Upload-Length": n, "Upload-Metadata": "filename " + base64.StdEncoding.EncodeToString([]byte(name))}, true)
 	}
@@ -299,11 +299,11 @@ func TestInboxWorkerRechecksPermissionsAndBoundary(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(root, "in"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	_, cap, err := f.newRequest(d, FileRequest{Title: "send", Destination: "/in", MaxBytes: 1, MaxFiles: 1})
+	_, capability, err := f.newRequest(d, FileRequest{Title: "send", Destination: "/in", MaxBytes: 1, MaxFiles: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
-	w := productCall(t, publicRequestUpload, d, "POST", "/uploads?filename=empty", nil, map[string]string{"cap": cap}, map[string]string{"Upload-Length": "0"}, true)
+	w := productCall(t, publicRequestUpload, d, "POST", "/uploads?filename=empty", nil, map[string]string{"cap": capability}, map[string]string{"Upload-Length": "0"}, true)
 	if w.Code != 201 {
 		t.Fatal(w.Code, w.Body.String())
 	}

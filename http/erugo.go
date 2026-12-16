@@ -119,7 +119,7 @@ func normalizeErugoURL(raw string) (string, error) {
 
 	parsed, err := url.Parse(cleaned)
 	if err != nil || !validIntegrationBase(parsed) {
-		return "", errors.New("Erugo requires a base HTTP(S) URL without credentials, query, or fragment")
+		return "", errors.New("the Erugo base URL must use HTTP(S) without credentials, query, or fragment")
 	}
 
 	return cleaned, nil
@@ -214,7 +214,7 @@ func probeErugo(ctx context.Context, cfg settings.Erugo, diag *integrationDiagno
 	}
 
 	if readErr != nil || erugoHTMLResponse(healthRes, healthBody) {
-		return errors.New("Erugo health check did not return an API response")
+		return errors.New("the Erugo health check did not return an API response")
 	}
 	diag.captureVersion(healthRes.Header.Get("X-Erugo-Version"), healthBody)
 	var health struct {

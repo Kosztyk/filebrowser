@@ -54,7 +54,7 @@ func TestScannerRequiresFinalTypedVerdict(t *testing.T) {
 
 func TestIntegrationTransportGuards(t *testing.T) {
 	var followed atomic.Int32
-	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		followed.Add(1)
 		_, _ = io.WriteString(w, `{"infected":false}`)
 	}))
@@ -106,7 +106,7 @@ func TestErugoMaskedDefaultsAndEndpointChange(t *testing.T) {
 func TestWOPILaunchUsesTrustedViewAndChecksSession(t *testing.T) {
 	f, d, root, _ := featureFixture(t)
 	fixtureFile(t, root, "book.docx", "document")
-	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, `<wopi-discovery><net-zone><app><action ext="docx" name="edit" urlsrc="https://other.invalid/app"/><action ext="docx" name="view" urlsrc="/office/view?lang=en&amp;permission=edit&amp;WOPISrc=old&amp;access_token=old"/></app></net-zone></wopi-discovery>`)
 	}))
 	defer s.Close()
@@ -290,7 +290,7 @@ func TestConvertSyncUsesDurableWorker(t *testing.T) {
 }
 
 func TestConvertRejectsPartialOutput(t *testing.T) {
-	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusPartialContent)
 		_, _ = io.WriteString(w, "incomplete")
 	}))

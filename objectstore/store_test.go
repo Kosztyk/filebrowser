@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/md5"
 	"encoding/hex"
+	"encoding/json"
 	"encoding/xml"
 	"fmt"
 	"io"
@@ -715,5 +716,24 @@ func TestS3RootListingDoesNotIncludeItself(t *testing.T) {
 	entries, e = fd2.Readdir(2)
 	if e != nil || len(entries) != 1 || entries[0].Name() != "child" {
 		t.Fatal(entries, e)
+	}
+}
+
+func TestObjectStatCompatibility(t *testing.T) {
+	info := fileInfo{n: node{ID: 8, UID: 123, GID: 456}, device: 42}
+	version := files.VersionInfo(info)
+	if version.UID != 123 || version.GID != 456 || version.Identity != "42:8" {
+		t.Fatalf("unexpected object version: %+v", version)
+	}
+	const oldIdentity = "struct { Dev uint64; Ino uint64; Uid uint32; Gid uint32 }:42:8"
+	if got := files.StableIdentity(info); got != oldIdentity {
+		t.Fatalf("persisted object identity changed: %q", got)
+	}
+	raw, err := json.Marshal(info.Sys())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw) != `{"Dev":42,"Ino":8,"Uid":123,"Gid":456}` {
+		t.Fatalf("object stat JSON changed: %s", raw)
 	}
 }

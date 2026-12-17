@@ -1,6 +1,6 @@
 # Building File Browser
 
-See [build and verification](docs/build.md) for the 4.0.2 toolchain and CI commands. For installation, upgrades and rollback, use the [installation guide](docs/installation.md).
+See [build and verification](docs/build.md) for the 4.0.3 toolchain and CI commands. For installation, upgrades and rollback, use the [installation guide](docs/installation.md).
 
 ## Project Structure
 

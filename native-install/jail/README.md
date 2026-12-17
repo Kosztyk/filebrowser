@@ -1,4 +1,4 @@
-# Upgrade File Browser 3.3.1 to 4.0.2 inside a Linux jail
+# Upgrade File Browser 3.3.1 to 4.0.3 inside a Linux jail
 
 Use this helper to upgrade a running **File Browser v3.3.1/directory-fix** service in place. It keeps the original executable for rollback. Run the commands as root **inside the jail**. The host, a Docker application container and a fresh installation are outside this procedure.
 
@@ -17,14 +17,14 @@ The helper requires Linux AMD64 or ARM64, systemd, Python 3.8+, GNU coreutils an
 
 Confirm your datasets and permissions before upgrading. Keep an independent backup of the jail and snapshots of the served files. The helper excludes `/mnt/data` from its backups. Keep the service files, logs and backups private.
 
-Download **one** ZIP and the external `SHA256SUMS` from the 4.0.2 GitHub release. Place them together in a fresh private directory inside the jail. In that directory, choose the matching block.
+Download **one** ZIP and the external `SHA256SUMS` from the 4.0.3 GitHub release. Place them together in a fresh private directory inside the jail. In that directory, choose the matching block.
 
 **Jail ZIP**
 
 ```bash
 umask 077
 sha256sum --check --ignore-missing SHA256SUMS &&
-python3 -m zipfile -e filebrowser-jail-4.0.2.zip . &&
+python3 -m zipfile -e filebrowser-jail-4.0.3.zip . &&
 cd fb-jail &&
 sha256sum -c SHA256SUMS &&
 python3 filebrowser.py check
@@ -35,8 +35,8 @@ python3 filebrowser.py check
 ```bash
 umask 077
 sha256sum --check --ignore-missing SHA256SUMS &&
-python3 -m zipfile -e filebrowser-4.0.2-full.zip . &&
-cd filebrowser-4.0.2-full &&
+python3 -m zipfile -e filebrowser-4.0.3-full.zip . &&
+cd filebrowser-4.0.3-full &&
 sha256sum -c SHA256SUMS &&
 cd native-install/jail &&
 python3 filebrowser.py check
@@ -57,7 +57,7 @@ python3 filebrowser.py status
 
 The helper stops File Browser, verifies a cold backup, replaces the executable and restarts the service. It requires three consecutive successful checks of the running process, database and HTTP response. If replacement or startup fails, it attempts to restore 3.3.1. The upgrade command returns an error even if automatic rollback succeeds.
 
-Expect `File Browser v4.0.2/security-review` and a healthy service. Test login, permissions, a share and a download at the existing URL. Use a disposable file for any write test. Resume traffic when satisfied.
+Expect `File Browser v4.0.3/security-review` and a healthy service. Test login, permissions, a share and a download at the existing URL. Use a disposable file for any write test. Resume traffic when satisfied.
 
 ## Roll back to 3.3.1
 
@@ -68,12 +68,12 @@ python3 filebrowser.py rollback &&
 python3 filebrowser.py status
 ```
 
-Rollback verifies the saved 3.3.1 backup before stopping 4.0.2. It also works when 4.0.2 is stopped and its installation is intact. It saves the current state, restores the old program, database and matching transfer state, then starts and checks 3.3.1. If recovery fails after the safety copy, the helper attempts to reinstate 4.0.2. It restarts that version if previously active.
+Rollback verifies the saved 3.3.1 backup before stopping 4.0.3. It also works when 4.0.3 is stopped and its installation is intact. It saves the current state, restores the old program, database and matching transfer state, then starts and checks 3.3.1. If recovery fails after the safety copy, the helper attempts to reinstate 4.0.3. It restarts that version if previously active.
 
 Keep the complete private directory `/var/backups/filebrowser-jail/` and the helper script. Rollback uses the saved executable and backup manifest independently of the release binaries.
 
-- `LAST` identifies the verified `before-4.0.2-*` backup for recovery.
-- `before-rollback-*` retains the 4.0.2 state saved before manual recovery.
+- `LAST` identifies the verified `before-4.0.3-*` backup for recovery.
+- `before-rollback-*` retains the 4.0.3 state saved before manual recovery.
 - Each backup also saves configuration, service files and any local overrides. Rollback leaves the live configuration and service files in place. Avoid unrelated configuration changes during the upgrade.
 
 If interrupted, preserve every copy. Check `python3 filebrowser.py status`, `/usr/local/bin/filebrowser version`, `systemctl is-active filebrowser` and the private service log before taking further action.

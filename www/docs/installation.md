@@ -1,13 +1,13 @@
-# Install or upgrade File Browser 4.0.2
+# Install or upgrade File Browser 4.0.3
 
-Choose [Docker Compose](#fresh-compose-installation), [native Linux](https://github.com/Kosztyk/filebrowser/blob/V4.0.2/NATIVE_INSTALL.md) or the [systemd jail upgrade](https://github.com/Kosztyk/filebrowser/blob/V4.0.2/native-install/jail/README.md). If a server already has users, shares or files, start with [the upgrade checklist](#upgrade-an-existing-installation).
+Choose [Docker Compose](#fresh-compose-installation), [native Linux](https://github.com/Kosztyk/filebrowser/blob/V4.0.3/NATIVE_INSTALL.md) or the [systemd jail upgrade](https://github.com/Kosztyk/filebrowser/blob/V4.0.3/native-install/jail/README.md). If a server already has users, shares or files, start with [the upgrade checklist](#upgrade-an-existing-installation).
 
 ## Fresh Compose installation
 
 Use Docker with BuildKit and Compose v2 on a Linux host. Run the following in a fresh directory. Set `FILEBROWSER_PORT` before the first start. The default `8000:80` publishes on all interfaces.
 
 ```bash
-git clone --branch V4.0.2 --depth 1 https://github.com/Kosztyk/filebrowser.git
+git clone --branch V4.0.3 --depth 1 https://github.com/Kosztyk/filebrowser.git
 cd filebrowser
 echo 'FILEBROWSER_PORT=127.0.0.1:8000' > .env
 docker compose config --quiet
@@ -19,12 +19,12 @@ The standard build uses `Dockerfile.source` and needs network access to download
 
 ### Use the full ZIP offline
 
-Download `filebrowser-4.0.2-full.zip` and `SHA256SUMS` from [V4.0.2](https://github.com/Kosztyk/filebrowser/releases/tag/V4.0.2). Transfer both to a new directory on a Linux AMD64 or ARM64 host with Docker and Compose installed. Keep the ZIP structure intact.
+Download `filebrowser-4.0.3-full.zip` and `SHA256SUMS` from [V4.0.3](https://github.com/Kosztyk/filebrowser/releases/tag/V4.0.3). Transfer both to a new directory on a Linux AMD64 or ARM64 host with Docker and Compose installed. Keep the ZIP structure intact.
 
 ```bash
 sha256sum --check --ignore-missing SHA256SUMS &&
-unzip -q filebrowser-4.0.2-full.zip &&
-cd filebrowser-4.0.2-full &&
+unzip -q filebrowser-4.0.3-full.zip &&
+cd filebrowser-4.0.3-full &&
 sha256sum --check --quiet SHA256SUMS &&
 echo 'FILEBROWSER_PORT=127.0.0.1:8000' > .env &&
 sh start-offline.sh
@@ -45,9 +45,11 @@ Use a TLS reverse proxy for remote access. Allow the request methods and headers
 
 ## Upgrade an existing installation
 
+When upgrading from 4.0.2, keep the same data paths, database and upload journal. The directory fix requires no schema migration or cache cleanup.
+
 ### 1. Identify your current storage
 
-For a native service, follow [the Linux guide](https://github.com/Kosztyk/filebrowser/blob/V4.0.2/NATIVE_INSTALL.md). For Compose, record your image, version, project name, port binding, environment files and current mounts. Substitute your container name if it differs.
+For a native service, follow [the Linux guide](https://github.com/Kosztyk/filebrowser/blob/V4.0.3/NATIVE_INSTALL.md). For Compose, record your image, version, project name, port binding, environment files and current mounts. Substitute your container name if it differs.
 
 ```bash
 docker inspect filebrowser --format '{{.Config.Image}}'
@@ -57,7 +59,7 @@ docker port filebrowser
 
 The new project name defaults to `filebrowser`. Older deployments may use project-prefixed names such as `myproject_filebrowser-database` and a host port of 8080. Docker creates an empty named volume if a specified name does not exist.
 
-| Container path | What to preserve | 4.0.2 default volume | Override in `.env` |
+| Container path | What to preserve | 4.0.3 default volume | Override in `.env` |
 | --- | --- | --- | --- |
 | `/srv` | Served files, history and related hidden directories | `filebrowser_filebrowser` | `FILEBROWSER_DATA_VOLUME` |
 | `/database` | Main database, upload journal, artifacts and any storage metadata | `filebrowser_database` | `FILEBROWSER_DB_VOLUME` |
@@ -86,4 +88,4 @@ Use the existing account. Check scopes and permissions, open a known share, uplo
 
 ### Rollback
 
-Pause traffic and stop the new server. Preserve the 4.0.2 state separately for investigation. Restore the original image, configuration and matching cold backup, including the previous database, journal, artifacts and data. Restore any original container name and port settings. Start the prior project and verify login, shares and a sample download. Reconcile any user writes since the backup before restoring data. Reverting an application database alone cannot reverse filesystem writes or requests already sent to external services.
+Pause traffic and stop the new server. Preserve the 4.0.3 state separately for investigation. Restore the original image, configuration and matching cold backup, including the previous database, journal, artifacts and data. Restore any original container name and port settings. Start the prior project and verify login, shares and a sample download. Reconcile any user writes since the backup before restoring data. Reverting an application database alone cannot reverse filesystem writes or requests already sent to external services.

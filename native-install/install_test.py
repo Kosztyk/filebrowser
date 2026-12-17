@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Install the packaged Filebrowser 4.0.2 on the NEW native Linux test machine."""
+"""Install the packaged Filebrowser 4.0.3 on the NEW native Linux test machine."""
 import argparse
 import json
 import os
@@ -24,14 +24,14 @@ def selected_binary():
     name = "linux-" + arch + "/filebrowser"
     binary = PACKAGE / name
     if not (PACKAGE / "binaries.json").is_file() or not binary.is_file():
-        raise RuntimeError("Extract filebrowser-4.0.2-full.zip from the GitHub release to use the native installer")
+        raise RuntimeError("Extract filebrowser-4.0.3-full.zip from the GitHub release to use the native installer")
     manifest = json.loads((PACKAGE / "binaries.json").read_text())
-    if manifest.get("version") != "4.0.2" or migration.sha256(binary) != manifest["binaries"].get(name):
+    if manifest.get("version") != "4.0.3" or migration.sha256(binary) != manifest["binaries"].get(name):
         raise RuntimeError("The packaged executable checksum is invalid")
     # Python's ZIP extractor does not restore executable mode automatically.
     binary.chmod(0o755)
     version = subprocess.check_output([str(binary), "version"], text=True).strip()
-    if "v4.0.2/" not in version:
+    if "v4.0.3/" not in version:
         raise RuntimeError("The packaged executable has an unexpected version")
     print("Packaged executable: " + version, flush=True)
     return binary
@@ -57,7 +57,7 @@ def upgrade_existing(binary):
         raise RuntimeError("The database is empty; restore it before upgrading")
     directory = migration.local("/var/backups/filebrowser-upgrade")
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    rollback = Path(tempfile.mkdtemp(prefix="before-4.0.2-", dir=directory))
+    rollback = Path(tempfile.mkdtemp(prefix="before-4.0.3-", dir=directory))
     was_active = migration.active()
     state_paths=[migration.UPLOAD_JOURNAL,migration.UPLOAD_JOURNAL+".artifacts",migration.OBJECT_DATABASE,migration.OBJECT_DATABASE+".tails"]
     saved = False
@@ -109,7 +109,7 @@ def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    restore = commands.add_parser("restore", help="restore an old backup and install 4.0.2 before first start")
+    restore = commands.add_parser("restore", help="restore an old backup and install 4.0.3 before first start")
     restore.add_argument("backup_archive")
     restore.add_argument("--object-prefix",help="new isolated prefix for a portable S3 TEST restore")
     restore.add_argument("--keep-existing-data", action="store_true",
@@ -121,7 +121,7 @@ def main():
     binary = selected_binary()
     if args.command == "restore":
         migration.restore(args.backup_archive, str(binary), keep_existing_data=args.keep_existing_data,object_prefix=args.object_prefix)
-        print("Filebrowser 4.0.2 is installed at /usr/local/bin/filebrowser.")
+        print("Filebrowser 4.0.3 is installed at /usr/local/bin/filebrowser.")
         print("The restored original executable was replaced before the service was started.")
     else:
         upgrade_existing(binary)

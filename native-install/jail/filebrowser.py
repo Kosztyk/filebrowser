@@ -30,7 +30,7 @@ SETTINGS = (CONFIG, "etc/filebrowser.env", SERVICE, SERVICE+".d")
 STATE = (DB, JOURNAL, ART, BIN)
 BASE = "var/backups/filebrowser-jail"
 OLD = "File Browser v3.3.1/directory-fix"
-RELEASE = "4.0.2"
+RELEASE = "4.0.3"
 NEW = f"File Browser v{RELEASE}/security-review"
 HEALTH_PATH = "/health"
 WAIT = 45
@@ -65,7 +65,7 @@ def target():
          "Missing release manifest. Extract the jail or full release ZIP.")
     metadata = json.loads(manifest.read_text())
     need(isinstance(metadata, dict) and metadata.get("version") == RELEASE,
-         "Expected a 4.0.2 release manifest.")
+         "Expected a 4.0.3 release manifest.")
     key = f"linux-{arch}/filebrowser"
     binaries = metadata.get("binaries")
     need(isinstance(binaries, dict) and isinstance(binaries.get(key), str)
@@ -73,7 +73,7 @@ def target():
          "Missing or invalid checksum for " + key)
     exe = package / key
     need(exe.resolve() == exe and exe.is_file() and sha(exe) == binaries[key],
-         "The bundled 4.0.2 executable failed verification.")
+         "The bundled 4.0.3 executable failed verification.")
     if not os.access(exe, os.X_OK):
         exe.chmod(0o755)
     need(version(exe)==NEW, "Unexpected bundled version.")
@@ -275,7 +275,7 @@ def recovery_point():
     marker=base/"LAST"
     need(marker.is_file() and not marker.is_symlink(),"No 3.3.1 restore point recorded.")
     name,digest=marker.read_text().strip().split()
-    need(re.fullmatch(r"before-4\.0\.2-[A-Za-z0-9_-]+",name), "Invalid backup name.")
+    need(re.fullmatch(rf"before-{re.escape(RELEASE)}-[A-Za-z0-9_-]+",name), "Invalid backup name.")
     point=base/name
     need(point.resolve()==point and point.is_dir(),"Missing backup directory.")
     mf=point/"manifest.json"
@@ -351,7 +351,7 @@ def check():
     room(3*reserve+128*1024*1024)
     need(shutil.disk_usage((SYSROOT/BIN).parent).free >= exe.stat().st_size+16777216, "Low space on executable disk.")
     need(shutil.disk_usage((SYSROOT/DB).parent).free >= reserve+16777216, "Low space for database recovery.")
-    say("Ready for 4.0.2. The current service and database passed the checks.")
+    say("Ready for 4.0.3. The current service and database passed the checks.")
     return exe
 
 def upgrade():
@@ -359,7 +359,7 @@ def upgrade():
     replacing=False
     try:
         stop()
-        point=snapshot("before-4.0.2")
+        point=snapshot(f"before-{RELEASE}")
         need(version(SYSROOT/BIN)==OLD and sha(SYSROOT/BIN)==sha(point/BIN),"Unexpected backup version.")
         remember(point)
         replacing=True
@@ -381,7 +381,7 @@ def rollback():
     check_host()
     layout()
     point=recovery_point()
-    need(version(SYSROOT/BIN)==NEW, "Manual rollback expects 4.0.2. Check the installed version first.")
+    need(version(SYSROOT/BIN)==NEW, "Manual rollback expects 4.0.3. Check the installed version first.")
     say("Selected",point)
     was_running=state()=="active"
     restoring=False
@@ -393,13 +393,13 @@ def rollback():
         start_and_test(OLD)
     except BaseException:
         if restoring:
-            say("Rollback failed. Attempting to reinstate the saved 4.0.2 state.")
+            say("Rollback failed. Attempting to reinstate the saved 4.0.3 state.")
             stop()
             restore_state(safety)
         if was_running and state() in ("inactive","failed"):
             start_and_test(NEW)
         raise
-    say("Manual rollback complete. The discarded 4.0.2 state is retained at",safety)
+    say("Manual rollback complete. The discarded 4.0.3 state is retained at",safety)
 
 def main():
     os.umask(0o077)

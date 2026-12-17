@@ -250,7 +250,7 @@ try {
   await expect(
     page.getByRole("heading", { name: "About / System", exact: true }),
   ).toBeVisible();
-  await expect(page.locator("dl").first()).toContainText(process.env.FILEBROWSER_EXPECTED_VERSION || "4.0.2");
+  await expect(page.locator("dl").first()).toContainText(process.env.FILEBROWSER_EXPECTED_VERSION || "4.0.3");
   if (process.env.FILEBROWSER_EXPECTED_SOURCE_SHA) await expect(page.locator("dl").first()).toContainText(process.env.FILEBROWSER_EXPECTED_SOURCE_SHA);
   await expect(
     page.getByRole("button", { name: "Revoke", exact: true }).first(),

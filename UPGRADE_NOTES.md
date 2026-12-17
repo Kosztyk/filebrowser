@@ -1,4 +1,4 @@
-> For File Browser 4.0.2, see [installation and rollback](docs/installation.md) and [integrations](docs/integrations.md). The reference below describes an earlier version.
+> For File Browser 4.0.3, see [installation and rollback](docs/installation.md) and [integrations](docs/integrations.md). The reference below describes an earlier version.
 
 
 # Filebrowser custom build 3.1.0

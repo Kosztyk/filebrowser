@@ -155,7 +155,7 @@ jobs:
           trap 'docker compose down' EXIT
           sh start-offline.sh
           curl -fsS http://127.0.0.1:8000/health
-          docker compose exec -T filebrowser /bin/filebrowser version | grep -Fx 'File Browser v4.0.2/security-review'
+          docker compose exec -T filebrowser /bin/filebrowser version | grep -Fx 'File Browser v4.0.3/security-review'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-assets
@@ -216,7 +216,7 @@ jobs:
         run: |
           docker compose up -d --no-build --pull never --wait --wait-timeout 90 filebrowser
           curl --fail --silent --show-error http://127.0.0.1:8000/health
-          docker compose exec -T filebrowser /bin/filebrowser version | grep -Fx 'File Browser v4.0.2/docker-source'
+          docker compose exec -T filebrowser /bin/filebrowser version | grep -Fx 'File Browser v4.0.3/docker-source'
       - if: always()
         run: docker compose down
 

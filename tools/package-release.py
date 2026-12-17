@@ -83,7 +83,7 @@ def package(work):
     tree = subprocess.check_output(["git", "ls-tree", "-rz", "--full-tree", commit])
     source_sha = hashlib.sha256(tree).hexdigest()
     version = Path("VERSION.txt").read_text().strip()
-    require(version == "4.0.2", "Expected VERSION.txt to contain 4.0.2")
+    require(version == "4.0.3", "Expected VERSION.txt to contain 4.0.3")
     full, jail, assets = work / f"filebrowser-{version}-full", work / "fb-jail", work / "release-assets"
     jail.mkdir()
     assets.mkdir()

@@ -1,4 +1,4 @@
-# Build and verify 4.0.2
+# Build and verify 4.0.3
 
 Use a clean checkout with Go 1.27.5, Node.js 26.13.0, pnpm 12.16.1 and Task 3.54.0. The backend embeds the production frontend. Build the frontend before compiling a standalone executable.
 
@@ -31,10 +31,10 @@ The script reads the committed files from `git archive HEAD`, adds the built fro
 ```bash
 cd release-assets
 sha256sum --check SHA256SUMS
-unzip -tq filebrowser-4.0.2-full.zip
-unzip -tq filebrowser-jail-4.0.2.zip
+unzip -tq filebrowser-4.0.3-full.zip
+unzip -tq filebrowser-jail-4.0.3.zip
 ```
 
-The full ZIP has the repository layout under `filebrowser-4.0.2-full/`. The jail kit extracts to `fb-jail/`. Both ZIPs have an internal checksum file, and the release has a separate checksum file covering all four downloads. Verify the external checksum before extraction.
+The full ZIP has the repository layout under `filebrowser-4.0.3-full/`. The jail kit extracts to `fb-jail/`. Both ZIPs have an internal checksum file, and the release has a separate checksum file covering all four downloads. Verify the external checksum before extraction.
 
-The [CI workflow](../.github/workflows/ci.yaml) builds and starts the source and offline Compose images, compares the executables in the ZIP and tar archives and runs a transfer against the packaged executable. A release commit on `master` with subject `release: File Browser 4.0.2` publishes the checked artifacts and matching notes under `V4.0.2` after every required job passes. Publishing to a container registry is separate.
+The [CI workflow](../.github/workflows/ci.yaml) builds and starts the source and offline Compose images, compares the executables in the ZIP and tar archives and runs a transfer against the packaged executable. A release commit on `master` with subject `release: File Browser 4.0.3` publishes the checked artifacts and matching notes under `V4.0.3` after every required job passes. Publishing to a container registry is separate.

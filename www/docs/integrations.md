@@ -13,7 +13,7 @@ If a conversion or share shows `needs_review` in **Activity & jobs**, check the 
 
 ## Example stack
 
-The [optional Compose example](https://github.com/Kosztyk/filebrowser/blob/V4.0.2/deploy/examples/compose.integrations.yaml) uses its own project, ports, service names and volumes. Review [the example variables](https://github.com/Kosztyk/filebrowser/blob/V4.0.2/deploy/examples/.env.example) and create private configuration files before use. The example uses third-party images with version-specific APIs. Verify their availability, pin trusted versions and keep their internal endpoints off the public network.
+The [optional Compose example](https://github.com/Kosztyk/filebrowser/blob/V4.0.3/deploy/examples/compose.integrations.yaml) uses its own project, ports, service names and volumes. Review [the example variables](https://github.com/Kosztyk/filebrowser/blob/V4.0.3/deploy/examples/.env.example) and create private configuration files before use. The example uses third-party images with version-specific APIs. Verify their availability, pin trusted versions and keep their internal endpoints off the public network.
 
 Run Compose from the example directory so relative paths resolve correctly. The build context points to the repository root.
 

@@ -1,4 +1,4 @@
-# File Browser 4.0.2 user guide
+# File Browser 4.0.3 user guide
 
 Open **Workspace** in the sidebar. It opens on **Transfers**. Select **Back to files** to return to the folder view.
 
@@ -48,7 +48,7 @@ Use **View submissions** to check progress. **Rotate link** issues a replacement
 
 In **Workspace → API tokens**, select an existing folder, set an expiry and grant only the operations the client needs. For a download from `/reports`, select that folder and only `read`. Copy the token when shown and save it in a private file with mode `600`.
 
-Run the [transfer helper](https://github.com/Kosztyk/filebrowser/blob/V4.0.2/tools/filebrowser-transfer.py) from the repository root with Python 3.10 or later. Substitute your server URL, including its base path, and the full remote path within your account.
+Run the [transfer helper](https://github.com/Kosztyk/filebrowser/blob/V4.0.3/tools/filebrowser-transfer.py) from the repository root with Python 3.10 or later. Substitute your server URL, including its base path, and the full remote path within your account.
 
 ```bash
 python3 tools/filebrowser-transfer.py --server https://files.example.com \

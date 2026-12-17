@@ -1,6 +1,7 @@
 package fbhttp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -196,6 +197,40 @@ func (f *featureRuntime) indexDirectory(ctx context.Context, j *Job, d *data) (a
 	complete = true
 	return snap, nil
 }
+
+// A completed job can outlive its index. Look up only the remaining
+// directory buckets so an evicted job cannot mask a valid replacement.
+func (f *featureRuntime) cachedDirectoryID(d *data, p directoryWork) (string, error) {
+	var id string
+	err := f.m.journal.View(func(tx *bolt.Tx) error {
+		prefix := []byte("directory-")
+		jobs := tx.Bucket(jobsBucket)
+		cursor := tx.Cursor()
+		for key, _ := cursor.Seek(prefix); bytes.HasPrefix(key, prefix); key, _ = cursor.Next() {
+			jobID := key[len(prefix):]
+			raw := jobs.Get(jobID)
+			if raw == nil {
+				continue
+			}
+			j, err := decodeJob(raw)
+			if err != nil {
+				return err
+			}
+			if j.ID != string(jobID) || j.Owner != d.user.ID || j.Kind != "index" || j.State != "succeeded" {
+				continue
+			}
+			var old directoryWork
+			var snap directorySnapshot
+			if json.Unmarshal(j.Payload, &old) == nil && old == p && json.Unmarshal(j.Result, &snap) == nil && time.Now().Before(snap.Expires) {
+				id = j.ID
+				break
+			}
+		}
+		return nil
+	})
+	return id, err
+}
+
 func (f *featureRuntime) directoryPage(w http.ResponseWriter, r *http.Request, d *data) (int, error) {
 	info, e := d.user.Fs.Stat(r.URL.Path)
 	if e != nil {
@@ -226,33 +261,43 @@ func (f *featureRuntime) directoryPage(w http.ResponseWriter, r *http.Request, d
 	if len(p.Filter) > 200 {
 		return http.StatusBadRequest, nil
 	}
-	id := q.Get("snapshot")
-	if id == "" && q.Get("refresh") != "true" {
-		for _, j := range f.list() {
-			if j.Owner != d.user.ID || j.Kind != "index" || j.State != "succeeded" {
-				continue
-			}
-			var old directoryWork
-			var snap directorySnapshot
-			if json.Unmarshal(j.Payload, &old) == nil && old == p && json.Unmarshal(j.Result, &snap) == nil && time.Now().Before(snap.Expires) {
-				id = j.ID
-				break
-			}
-		}
-	}
-	if id == "" {
-		j, e := f.submit(d, "index", p, nil)
-		if e != nil {
-			return errToStatus(e), e
+	submitIndex := func() (int, error) {
+		// De-duplicate active jobs, but never replay a completed job for a
+		// missing index when a client reuses an Idempotency-Key on GET.
+		request := *d
+		request.idempotency = ""
+		j, err := f.submit(&request, "index", p, nil)
+		if err != nil {
+			return errToStatus(err), err
 		}
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.WriteHeader(http.StatusAccepted)
 		return renderJSON(w, r, map[string]any{"indexing": true, "jobId": j.ID})
 	}
+	id := q.Get("snapshot")
+	implicit := id == ""
+	if implicit && q.Get("refresh") != "true" {
+		id, e = f.cachedDirectoryID(d, p)
+		if e != nil {
+			return errToStatus(e), e
+		}
+	}
+	if id == "" {
+		return submitIndex()
+	}
 	job, e := f.get(id)
+	if implicit && errors.Is(e, os.ErrNotExist) {
+		return submitIndex()
+	}
 	var original directoryWork
 	var snap directorySnapshot
-	if e != nil || job.Owner != d.user.ID || job.Kind != "index" || job.State != "succeeded" || json.Unmarshal(job.Payload, &original) != nil || json.Unmarshal(job.Result, &snap) != nil || time.Now().After(snap.Expires) {
+	if e != nil || job.Owner != d.user.ID || job.Kind != "index" || job.State != "succeeded" || json.Unmarshal(job.Payload, &original) != nil || json.Unmarshal(job.Result, &snap) != nil {
+		return http.StatusConflict, errors.New("directory snapshot expired or changed; refresh")
+	}
+	if !time.Now().Before(snap.Expires) {
+		if implicit {
+			return submitIndex()
+		}
 		return http.StatusConflict, errors.New("directory snapshot expired or changed; refresh")
 	}
 	p.RefreshToken = original.RefreshToken
@@ -312,6 +357,11 @@ func (f *featureRuntime) directoryPage(w http.ResponseWriter, r *http.Request, d
 		}
 		return nil
 	})
+	// Another index may have evicted this one between lookup and read.
+	// Clients paging through an explicit snapshot still need a 409.
+	if implicit && errors.Is(e, os.ErrNotExist) {
+		return submitIndex()
+	}
 	if e != nil {
 		return http.StatusConflict, errors.New("directory snapshot no longer available; refresh")
 	}

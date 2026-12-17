@@ -1,6 +1,8 @@
-# File Browser 4.0.2
+# File Browser 4.0.3
 
 Browse, share and manage files on your server from a web browser. This guide covers the [Kosztyk fork](https://github.com/Kosztyk/filebrowser).
+
+4.0.3 fixes a folder listing error that could occur when returning to a previously visited directory. [Read about the fix](changelog.md).
 
 ## Start here
 
@@ -10,4 +12,4 @@ Browse, share and manage files on your server from a web browser. This guide cov
 - [Connect external services](integrations.md). Test Erugo, ConvertX, ClamAV and Collabora Online.
 - [Plan S3-compatible storage](object-storage.md). Check provider capabilities, local metadata requirements and backup procedures.
 
-[Download the release](https://github.com/Kosztyk/filebrowser/releases/tag/V4.0.2) · [Read the release notes](https://github.com/Kosztyk/filebrowser/blob/V4.0.2/docs/releases/4.0.2.md) · [Review the security policy](security.md)
+[Download the release](https://github.com/Kosztyk/filebrowser/releases/tag/V4.0.3) · [Read the release notes](https://github.com/Kosztyk/filebrowser/blob/V4.0.3/docs/releases/4.0.3.md) · [Review the security policy](security.md)

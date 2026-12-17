@@ -1,5 +1,9 @@
 # Changelog
 
+## [4.0.3](docs/releases/4.0.3.md) (2026-12-17)
+
+Fixed repeated HTTP 409 errors when reopening a folder after its cached index had been removed. Fresh requests rebuild the listing automatically. Requests for an obsolete snapshot still return 409 so clients can restart pagination safely.
+
 ## [4.0.2](docs/releases/4.0.2.md) (2026-12-16)
 
 The Kosztyk fork adds a recovery and transfer workspace, file requests, scoped tokens, storage controls and optional S3-compatible storage. See the [fork changelog](CHANGELOG_CUSTOM.md) for 4.0.2 and earlier 3.x releases.

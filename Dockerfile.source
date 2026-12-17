@@ -19,7 +19,7 @@ COPY VERSION.txt ./VERSION.txt
 COPY version/version.go ./version/version.go
 COPY . ./
 RUN test -s version/version.go || { echo "ERROR: version/version.go is empty" >&2; exit 1; }
-RUN test "$(tr -d '\r' < VERSION.txt)" = 4.0.2 || { echo "ERROR: expected 4.0.2 in VERSION.txt" >&2; exit 1; }
+RUN test "$(tr -d '\r' < VERSION.txt)" = 4.0.3 || { echo "ERROR: expected 4.0.3 in VERSION.txt" >&2; exit 1; }
 RUN for stale in http/upload_cache_memory.go http/upload_cache_memory_test.go http/upload_cache_redis.go; do \
       if [ -e "$stale" ]; then echo "Unexpected obsolete input $stale. Extract in a new directory." >&2; exit 1; fi; \
     done

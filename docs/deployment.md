@@ -1,4 +1,4 @@
-> For File Browser 4.0.2, see [installation and rollback](installation.md) and [integrations](integrations.md). The reference below describes an earlier version.
+> For File Browser 4.0.3, see [installation and rollback](installation.md) and [integrations](integrations.md). The reference below describes an earlier version.
 
 
 ## Self-Registration (Signup)

@@ -1,5 +1,9 @@
 # Kosztyk File Browser — fork changelog
 
+## [4.0.3](docs/releases/4.0.3.md) (2026-12-17)
+
+Fixed repeated HTTP 409 errors when reopening a folder after its cached index had been removed. Fresh requests rebuild the listing automatically. Requests for an obsolete snapshot still return 409 so clients can restart pagination safely.
+
 ## [4.0.2](docs/releases/4.0.2.md) (2026-12-16)
 
 - Added a Workspace with recovery, per-user storage accounting, indexed metadata search, favorites, recent files, upload-only requests, scoped API tokens and scan status.

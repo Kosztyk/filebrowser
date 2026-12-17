@@ -113,3 +113,77 @@ func TestDirectoryPagesKeepSectionsInEverySort(t *testing.T) {
 		}
 	}
 }
+
+func TestDirectoryPageRecoversEvictedIndex(t *testing.T) {
+	t.Run("browser", func(t *testing.T) { testEvictedIndex(t, "") })
+	t.Run("repeated-key", func(t *testing.T) { testEvictedIndex(t, "repeat-listing") })
+}
+
+func testEvictedIndex(t *testing.T, key string) {
+	f, d, scope, journal := featureFixture(t)
+	d.idempotency = key
+	for i := 0; i < 9; i++ {
+		if err := os.Mkdir(filepath.Join(scope, fmt.Sprintf("d%d", i)), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fixtureFile(t, scope, "d0/example.txt", "hello")
+	visit := func(i int, snapshot string, want int) string {
+		t.Helper()
+		w := httptest.NewRecorder()
+		url := fmt.Sprintf("/d%d/?paged=true&limit=200&offset=0", i)
+		if snapshot != "" {
+			url += "&snapshot=" + snapshot
+		}
+		status, err := f.directoryPage(w, httptest.NewRequest("GET", url, nil), d)
+		if status == 0 {
+			status = w.Code
+		}
+		if status != want {
+			t.Fatalf("GET %s got %d, want %d (%v)", url, status, want, err)
+		}
+		if want == 409 {
+			return ""
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		var response struct {
+			JobID string `json:"jobId"`
+			Items []files.FileInfo
+			Page  struct{ Snapshot string }
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
+			t.Fatal(err)
+		}
+		if want == 200 {
+			if len(response.Items) != 1 || response.Items[0].Name != "example.txt" {
+				t.Fatal("incorrect listing", response.Items)
+			}
+			return response.Page.Snapshot
+		}
+		j, err := f.get(response.JobID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if done := runJob(t, f, j); done.State != "succeeded" {
+			t.Fatal(done.Message)
+		}
+		return j.ID
+	}
+	old := visit(0, "", 202)
+	for i := 1; i < 8; i++ {
+		visit(i, "", 202)
+	}
+	if visit(0, "", 200) != old {
+		t.Fatal("lost an existing index")
+	}
+	visit(8, "", 202)
+	f = restartFeatures(t, f, d, journal)
+	visit(0, old, 409) // Never silently switch snapshots while paging.
+	next := visit(0, "", 202)
+	if next == old || visit(0, next, 200) != next || visit(0, "", 200) != next {
+		t.Fatal("the replacement index was not reused")
+	}
+	visit(0, old, 409)
+}

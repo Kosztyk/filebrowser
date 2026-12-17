@@ -1,4 +1,4 @@
-# File Browser 4.0.2 documentation
+# File Browser 4.0.3 documentation
 
 ## Install and maintain
 
@@ -10,7 +10,7 @@
 
 ## Use File Browser
 
-- [Workspace guide](4.0.2.md) covers transfers, prepared ZIPs, activity, recovery, storage, search, favorites, file requests, tokens and security.
+- [Workspace guide](workspace.md) covers transfers, prepared ZIPs, activity, recovery, storage, search, favorites, file requests, tokens and security.
 - [Python transfer client](transfers.md) covers uploads, resumable downloads, batch retries and jobs.
 - [Integrations](integrations.md) covers Erugo, ConvertX, ClamAV and Collabora Online.
 - [Object storage](object-storage.md) covers S3 requirements, credentials, backups and isolated restores.
@@ -19,4 +19,4 @@
 
 [Server CLI](cli/filebrowser.md) · [Authentication](authentication.md) · [Customization](customization.md) · [Command execution](command-execution.md) · [Troubleshooting](troubleshooting.md)
 
-Read the [4.0.2 release notes](releases/4.0.2.md) and [fork changelog](../CHANGELOG_CUSTOM.md) for version-specific changes. Older guides with a version in their filename describe that version's defaults.
+Read the [4.0.3 release notes](releases/4.0.3.md) and [fork changelog](../CHANGELOG_CUSTOM.md) for version-specific changes. Older guides with a version in their filename describe that version's defaults.

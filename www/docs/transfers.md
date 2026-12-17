@@ -1,6 +1,6 @@
 # Native transfer helper
 
-Use [filebrowser-transfer.py](https://github.com/Kosztyk/filebrowser/blob/V4.0.2/tools/filebrowser-transfer.py) with Python 3.10 or later. It uses only the standard library. Run these commands from the repository root or the extracted full ZIP on your client.
+Use [filebrowser-transfer.py](https://github.com/Kosztyk/filebrowser/blob/V4.0.3/tools/filebrowser-transfer.py) with Python 3.10 or later. It uses only the standard library. Run these commands from the repository root or the extracted full ZIP on your client.
 
 ```bash
 python3 tools/filebrowser-transfer.py --help

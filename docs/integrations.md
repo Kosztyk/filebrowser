@@ -4,9 +4,9 @@ File Browser works without these services. Configure a service in **Settings →
 
 | Service | How to check it | Important behavior |
 | --- | --- | --- |
-| Erugo | Send a small share, then create a reverse-share invitation for a test recipient. | Invited users upload to Erugo. To collect files on this server, select **File Browser folder** in [File requests](4.0.2.md#collect-files-from-someone-else). |
+| Erugo | Send a small share, then create a reverse-share invitation for a test recipient. | Invited users upload to Erugo. To collect files on this server, select **File Browser folder** in [File requests](workspace.md#collect-files-from-someone-else). |
 | ConvertX | Open the file action menu and convert a small supported document. Verify the output next to the original. | A web login page alone does not confirm API compatibility. The service needs the File Browser integration endpoints. |
-| ClamAV | Scan a small harmless file and check **Workspace → Security**. | Configure an HTTP scanning bridge in front of the daemon. Review skipped scans and the [oversize policy](4.0.2.md#scans-and-integrations). |
+| ClamAV | Scan a small harmless file and check **Workspace → Security**. | Configure an HTTP scanning bridge in front of the daemon. Review skipped scans and the [oversize policy](workspace.md#scans-and-integrations). |
 | Collabora Online | Open a disposable office document, save a change and reopen it. | The browser needs the public office URL. The office server needs an allowed WOPI callback URL that can reach File Browser. |
 
 If a conversion or share shows `needs_review` in **Activity & jobs**, check the remote service before retrying. It may have accepted the operation even if the response was lost. An interrupted outbound Erugo upload must restart from the beginning.

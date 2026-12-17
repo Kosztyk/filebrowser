@@ -4,7 +4,7 @@ name: filebrowser
 services:
   filebrowser:
     container_name: filebrowser
-    image: ${FILEBROWSER_IMAGE:-filebrowser-custom:4.0.2}
+    image: ${FILEBROWSER_IMAGE:-filebrowser-custom:4.0.3}
     pull_policy: build
     build:
       context: .
@@ -21,7 +21,7 @@ services:
       - database:/database
       - config:/config
 
-  # Compatibility with the existing two-service project. File Browser 4.0.2
+  # Compatibility with the existing two-service project. File Browser 4.0.3
   # keeps its upload journal in /database and can start independently.
   redis:
     container_name: redis
